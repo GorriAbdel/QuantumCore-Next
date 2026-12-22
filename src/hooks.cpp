@@ -25,10 +25,10 @@ using Microsoft::WRL::ComPtr;
 namespace qcn::hooks {
 namespace {
 
-using CreateFn = NVSDK_NGX_Result(NVSDK_NGX_CONV*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
-using EvalFn = NVSDK_NGX_Result(NVSDK_NGX_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
-using EvalCFn = NVSDK_NGX_Result(NVSDK_NGX_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback_C);
-using ReleaseFn = NVSDK_NGX_Result(NVSDK_NGX_CONV*)(NVSDK_NGX_Handle*);
+using CreateFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, NVSDK_NGX_Feature, NVSDK_NGX_Parameter*, NVSDK_NGX_Handle**);
+using EvalFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback);
+using EvalCFn = NVSDK_NGX_Result(NVSDK_CONV*)(ID3D12GraphicsCommandList*, const NVSDK_NGX_Handle*, const NVSDK_NGX_Parameter*, PFN_NVSDK_NGX_ProgressCallback_C);
+using ReleaseFn = NVSDK_NGX_Result(NVSDK_CONV*)(NVSDK_NGX_Handle*);
 using LoadLibFn = HMODULE(WINAPI*)(LPCWSTR, HANDLE, DWORD);
 
 template <class T>
@@ -106,9 +106,18 @@ bool EnsureFgPair(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
 
 void CaptureGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params) {
   if (!list || !params || !GetSettings().use_game_guides) return;
+  FeatureInfo fi{NVSDK_NGX_Feature_SuperSampling, 0, 0, false, false};
   auto it = g_features.find(handle);
-  if (it == g_features.end()) return;
-  const FeatureInfo& fi = it->second;
+  if (it != g_features.end()) {
+    fi = it->second;
+  } else {
+    // Created before our hooks installed: an upscaler evaluate carries Color, Output, and MotionVectors.
+    if (!Param<ID3D12Resource*>(params, NVSDK_NGX_Parameter_Color, nullptr) ||
+        !Param<ID3D12Resource*>(params, NVSDK_NGX_Parameter_Output, nullptr) ||
+        !Param<ID3D12Resource*>(params, NVSDK_NGX_Parameter_MotionVectors, nullptr)) {
+      return;
+    }
+  }
   if (fi.id != NVSDK_NGX_Feature_SuperSampling && fi.id != NVSDK_NGX_Feature_RayReconstruction) return;
 
   ID3D12Resource* mv = Param<ID3D12Resource*>(params, NVSDK_NGX_Parameter_MotionVectors, nullptr);
