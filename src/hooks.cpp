@@ -18,6 +18,7 @@
 #include "graph.hpp"
 #include "log.hpp"
 #include "ngx_nr.hpp"
+#include "qcn_dxil.h"
 #include "settings.hpp"
 
 using Microsoft::WRL::ComPtr;
@@ -57,7 +58,94 @@ struct GuideSlot {
   bool reset = false;
 };
 
+// Self-contained device-local SRV->UAV guide copier.
+// Owns its own root signature, PSO, and descriptor heap on the exact ID3D12Device* that owns the
+// DLSS command list, preventing cross-wrapper descriptor-heap AVs inside ReShade (dxgi.dll).
+struct GuideCopier {
+  ComPtr<ID3D12Device> dev;
+  ComPtr<ID3D12RootSignature> root;
+  ComPtr<ID3D12PipelineState> pso;
+  dx12::DescriptorRing desc;
+
+  bool Ensure(ID3D12Device* list_dev) {
+    if (!list_dev) return false;
+    if (dev && dev.Get() == list_dev && pso && root) return true;
+    if (dev && dev.Get() != list_dev) return false;
+    if (FAILED(list_dev->CreateRootSignature(0, QCN_COPYGUIDE, sizeof(QCN_COPYGUIDE), IID_PPV_ARGS(&root)))) return false;
+    D3D12_COMPUTE_PIPELINE_STATE_DESC pd = {};
+    pd.pRootSignature = root.Get();
+    pd.CS = {QCN_COPYGUIDE, sizeof(QCN_COPYGUIDE)};
+    if (FAILED(list_dev->CreateComputePipelineState(&pd, IID_PPV_ARGS(&pso)))) {
+      root.Reset();
+      return false;
+    }
+    if (!desc.Init(list_dev, 256)) {
+      pso.Reset();
+      root.Reset();
+      return false;
+    }
+    dev = list_dev;
+    return true;
+  }
+
+  void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* src_srv, ID3D12Resource* dst_uav,
+            uint32_t w, uint32_t h, bool is_depth) {
+    const uint32_t base = desc.AllocateBlock(10);
+    auto make_uav = [&](uint32_t slot, ID3D12Resource* r) {
+      D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
+      d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      d.Format = r ? dx12::TypedViewFormat(r->GetDesc().Format) : DXGI_FORMAT_R16G16B16A16_FLOAT;
+      dev->CreateUnorderedAccessView(r, nullptr, &d, desc.Cpu(base + slot));
+    };
+    auto make_srv = [&](uint32_t slot, ID3D12Resource* r, DXGI_FORMAT null_fmt) {
+      D3D12_SHADER_RESOURCE_VIEW_DESC d = {};
+      d.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+      d.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+      d.Texture2D.MipLevels = 1;
+      d.Format = r ? dx12::TypedViewFormat(r->GetDesc().Format) : null_fmt;
+      dev->CreateShaderResourceView(r, &d, desc.Cpu(base + slot));
+    };
+    make_uav(0, dst_uav);
+    make_uav(1, nullptr);
+    make_uav(2, nullptr);
+    make_uav(3, nullptr);
+    make_srv(4, is_depth ? src_srv : nullptr, DXGI_FORMAT_R32_FLOAT);
+    make_srv(5, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    make_srv(6, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    make_srv(7, is_depth ? nullptr : src_srv, DXGI_FORMAT_R16G16_FLOAT);
+    make_srv(8, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    make_srv(9, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+
+    uint32_t cb[32] = {};
+    cb[0] = w; cb[1] = h;
+    cb[2] = w; cb[3] = h;
+    cb[7] = is_depth ? 1u : 0u;
+    ID3D12DescriptorHeap* heaps[] = {desc.Heap()};
+    list->SetDescriptorHeaps(1, heaps);
+    list->SetComputeRootSignature(root.Get());
+    list->SetPipelineState(pso.Get());
+    list->SetComputeRoot32BitConstants(0, 32, cb, 0);
+    list->SetComputeRootDescriptorTable(1, desc.Gpu(base + 0));
+    list->SetComputeRootDescriptorTable(2, desc.Gpu(base + 4));
+    list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
+  }
+
+  void Reset() {
+    desc.Reset();
+    pso.Reset();
+    root.Reset();
+    dev.Reset();
+  }
+};
+
 constexpr size_t kGuideSlots = 4;
+constexpr uint32_t kPresRing = 4;
+constexpr uint32_t kMinFrameDim = 256;
+
+struct PresSlot {
+  ComPtr<ID3D12CommandAllocator> alloc;
+  uint64_t fence_val = 0;
+};
 
 std::mutex g_mutex;
 std::atomic<bool> g_installed{false};
@@ -65,22 +153,25 @@ std::atomic<bool> g_active{false};
 std::atomic<uint64_t> g_serial{0};
 std::unordered_map<const NVSDK_NGX_Handle*, FeatureInfo> g_features;
 std::array<GuideSlot, kGuideSlots> g_guides;
+GuideCopier g_copier;
 
-// Owned Before-FG & Present resources (zero mutation on game-owned buffers).
-ComPtr<ID3D12Resource> g_fg_src;
+// Owned Before-FG target (DLSSG.Backbuffer / DLSSG.HUDLess are both in NON_PIXEL_SHADER_RESOURCE during eval).
 ComPtr<ID3D12Resource> g_fg_target;
-uint64_t g_fg_back_token = 0;  // CPU-side GUID tag on real DLSSG.Backbuffer (zero dangling pointer, resize-safe)
 ULONGLONG g_fg_last_tick_ms = 0;
 D3D12_RESOURCE_STATES g_fg_state = D3D12_RESOURCE_STATE_COMMON;
 uint32_t g_fg_w = 0, g_fg_h = 0;
 DXGI_FORMAT g_fg_fmt = DXGI_FORMAT_UNKNOWN;
 std::atomic<bool> g_fg_ready{false};
 std::atomic<bool> g_fg_logged{false};
+std::atomic<bool> g_fg_bypass_logged{false};
+std::atomic<bool> g_proxy_logged{false};
 std::string g_route = "Idle";
 
-ComPtr<ID3D12CommandAllocator> g_pres_alloc;
+std::array<PresSlot, kPresRing> g_pres_ring;
+uint32_t g_pres_idx = 0;
 ComPtr<ID3D12GraphicsCommandList> g_pres_list;
 ComPtr<ID3D12Fence> g_pres_fence;
+HANDLE g_pres_event = nullptr;
 uint64_t g_pres_val = 0;
 ComPtr<ID3D12Resource> g_pres_src, g_pres_dst;
 uint32_t g_pres_w = 0, g_pres_h = 0;
@@ -93,15 +184,23 @@ EvalCFn g_real_eval_c = nullptr;
 ReleaseFn g_real_release = nullptr;
 LoadLibFn g_real_load = nullptr;
 
-bool EnsureFgPair(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
-  if (g_fg_src && g_fg_target && g_fg_w == w && g_fg_h == h && g_fg_fmt == fmt) return true;
-  g_fg_src.Reset(); g_fg_target.Reset();
+void DrainPresentFenceLocked(DWORD timeout_ms) {
+  if (!g_pres_fence || g_pres_val == 0 || !g_pres_event) return;
+  if (g_pres_fence->GetCompletedValue() < g_pres_val) {
+    if (SUCCEEDED(g_pres_fence->SetEventOnCompletion(g_pres_val, g_pres_event))) {
+      WaitForSingleObject(g_pres_event, timeout_ms);
+    }
+  }
+}
+
+bool EnsureFgTarget(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+  if (g_fg_target && g_fg_w == w && g_fg_h == h && g_fg_fmt == fmt) return true;
+  g_fg_target.Reset();
   g_fg_state = D3D12_RESOURCE_STATE_COMMON;
-  g_fg_src = dx12::CreateTex2D(dev, w, h, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"QCN FG Src");
   g_fg_target = dx12::CreateTex2D(dev, w, h, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COMMON, L"QCN FG Target");
   g_fg_w = w; g_fg_h = h; g_fg_fmt = fmt;
   g_fg_ready.store(false, std::memory_order_release);
-  return g_fg_src && g_fg_target;
+  return g_fg_target != nullptr;
 }
 
 void CaptureGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params) {
@@ -127,12 +226,13 @@ void CaptureGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* hand
 
   ComPtr<ID3D12Device> dev;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
-  if (!graph::Init(dev.Get())) return;
+  if (!g_copier.Ensure(dev.Get())) return;
 
   const D3D12_RESOURCE_DESC od = out->GetDesc();
   const D3D12_RESOURCE_DESC md = mv->GetDesc();
   if ((md.Flags & D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE) != 0) return;
   const uint32_t out_w = static_cast<uint32_t>(od.Width), out_h = od.Height;
+  if (out_w < kMinFrameDim || out_h < kMinFrameDim) return;
   const uint32_t rw = Param<unsigned int>(params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Width, fi.render_w);
   const uint32_t rh = Param<unsigned int>(params, NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height, fi.render_h);
   const uint32_t mw = static_cast<uint32_t>(md.Width), mh = md.Height;
@@ -155,8 +255,8 @@ void CaptureGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* hand
     dx12::Transition(list, slot.mv.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
   if (!slot.mv) return;
-  // Zero-barrier SRV->UAV copy: never mutates the game's motion-vector resource state.
-  if (!graph::CopyGuide(list, dev.Get(), mv, slot.mv.Get(), mw, mh, false)) return;
+  // Zero-barrier SRV->UAV copy on g_copier's matching device: never mutates game MV resource state.
+  g_copier.Copy(list, mv, slot.mv.Get(), mw, mh, false);
   dx12::Transition(list, slot.mv.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
   slot.d_x = slot.d_y = slot.d_w = slot.d_h = 0;
@@ -169,13 +269,12 @@ void CaptureGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* hand
       dx12::Transition(list, slot.depth.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     }
     if (slot.depth) {
-      if (graph::CopyGuide(list, dev.Get(), dp, slot.depth.Get(), dw, dh, true)) {
-        const bool d_low = (rw > 0 && rw < out_w) || (dw < out_w * 9u / 10u);
-        slot.d_x = std::min<uint32_t>(Param<unsigned int>(params, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u), dw);
-        slot.d_y = std::min<uint32_t>(Param<unsigned int>(params, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 0u), dh);
-        slot.d_w = std::min<uint32_t>(d_low && rw ? rw : out_w, dw - slot.d_x);
-        slot.d_h = std::min<uint32_t>(d_low && rh ? rh : out_h, dh - slot.d_y);
-      }
+      g_copier.Copy(list, dp, slot.depth.Get(), dw, dh, true);
+      const bool d_low = (rw > 0 && rw < out_w) || (dw < out_w * 9u / 10u);
+      slot.d_x = std::min<uint32_t>(Param<unsigned int>(params, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_X, 0u), dw);
+      slot.d_y = std::min<uint32_t>(Param<unsigned int>(params, NVSDK_NGX_Parameter_DLSS_Input_Depth_Subrect_Base_Y, 0u), dh);
+      slot.d_w = std::min<uint32_t>(d_low && rw ? rw : out_w, dw - slot.d_x);
+      slot.d_h = std::min<uint32_t>(d_low && rh ? rh : out_h, dh - slot.d_y);
       dx12::Transition(list, slot.depth.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     }
   }
@@ -192,7 +291,6 @@ void CaptureGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* hand
 }
 
 graph::GuideInput PickNewestGuideLocked(uint32_t w, uint32_t h) {
-  // Freshness watermark (OptiScaler Finished-picture-native-FG.md:34): always pick newest eligible capture.
   const GuideSlot* best = nullptr;
   for (const auto& s : g_guides) {
     if (!s.valid || s.out_w != w || s.out_h != h || !s.mv) continue;
@@ -214,33 +312,12 @@ graph::GuideInput PickNewestGuideLocked(uint32_t w, uint32_t h) {
 
 struct FgSwapGuard {
   NVSDK_NGX_Parameter* params = nullptr;
-  ID3D12Resource* orig_back = nullptr;
   ID3D12Resource* orig_hudless = nullptr;
-  bool swapped_back = false;
   bool swapped_hudless = false;
   ~FgSwapGuard() {
-    if (!params) return;
-    if (swapped_back) params->Set("DLSSG.Backbuffer", orig_back);
-    if (swapped_hudless) params->Set("DLSSG.HUDLess", orig_hudless);
+    if (params && swapped_hudless) params->Set("DLSSG.HUDLess", orig_hudless);
   }
 };
-
-void ApplyFgSwap(NVSDK_NGX_Parameter* params, ID3D12Resource* fg_back, ID3D12Resource* fg_hudless,
-                 ID3D12Resource* nr_target, FgSwapGuard& guard) {
-  guard.params = params;
-  guard.orig_back = fg_back;
-  params->Set("DLSSG.Backbuffer", nr_target);
-  guard.swapped_back = true;
-  if (fg_hudless) {
-    const D3D12_RESOURCE_DESC bd = fg_back->GetDesc();
-    const D3D12_RESOURCE_DESC hd = fg_hudless->GetDesc();
-    if (bd.Width == hd.Width && bd.Height == hd.Height && bd.Format == hd.Format) {
-      guard.orig_hudless = fg_hudless;
-      params->Set("DLSSG.HUDLess", nr_target);
-      guard.swapped_hudless = true;
-    }
-  }
-}
 
 void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* const_params, FgSwapGuard& guard) {
   const Settings s = GetSettings();
@@ -257,36 +334,43 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
                              fg_hudless->GetDesc().Height == bd.Height &&
                              fg_hudless->GetDesc().Format == bd.Format;
   ID3D12Resource* src_tex = hudless_match ? fg_hudless : fg_back;
-  const bool src_is_hudless = hudless_match;
   const D3D12_RESOURCE_DESC sd = src_tex->GetDesc();
   if (sd.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D || sd.SampleDesc.Count != 1) return;
   const uint32_t w = static_cast<uint32_t>(sd.Width), h = sd.Height;
-  if (w < 64 || h < 64 || !dx12::IsCopyableFormat(sd.Format)) return;
+  if (w < kMinFrameDim || h < kMinFrameDim || !dx12::IsCopyableFormat(sd.Format)) return;
 
   std::scoped_lock lock(g_mutex);
   if (mf_idx > 1u) {
     if (g_fg_target && g_fg_ready.load(std::memory_order_acquire) && g_fg_w == w && g_fg_h == h && g_fg_fmt == sd.Format) {
       g_fg_last_tick_ms = GetTickCount64();
-      ApplyFgSwap(params, fg_back, fg_hudless, g_fg_target.Get(), guard);
+      if (hudless_match) {
+        guard.params = params;
+        guard.orig_hudless = fg_hudless;
+        params->Set("DLSSG.HUDLess", g_fg_target.Get());
+        guard.swapped_hudless = true;
+      }
     }
     return;
   }
 
   ComPtr<ID3D12Device> dev;
   if (FAILED(list->GetDevice(IID_PPV_ARGS(&dev))) || !dev) return;
-  if (!graph::Init(dev.Get()) || !EnsureFgPair(dev.Get(), w, h, sd.Format)) return;
-
-  ID3D12Resource* input_srv = nullptr;
-  if (src_is_hudless) {
-    // dlssfg.rs:4476 guarantees DLSSG.HUDLess is already in NON_PIXEL_SHADER_RESOURCE.
-    input_srv = fg_hudless;
-  } else {
-    // dlssfg.rs:118 guarantees DLSSG.Backbuffer is in COPY_SOURCE | PIXEL_SHADER_RESOURCE -> CopyResource is 100% legal with zero barrier!
-    list->CopyResource(g_fg_src.Get(), fg_back);
-    dx12::Transition(list, g_fg_src.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    input_srv = g_fg_src.Get();
+  if (!graph::MatchesDevice(dev.Get()) && !graph::Init(dev.Get())) {
+    if (!g_fg_bypass_logged.exchange(true, std::memory_order_relaxed)) {
+      log::Warn("Before-FG bypassed safely: device wrapper mismatch");
+    }
+    return;
   }
+  if (!graph::MatchesDevice(dev.Get())) {
+    if (!g_fg_bypass_logged.exchange(true, std::memory_order_relaxed)) {
+      log::Warn("Before-FG bypassed safely: graph bound to different device wrapper");
+    }
+    return;
+  }
+  if (!EnsureFgTarget(dev.Get(), w, h, sd.Format)) return;
 
+  // Per dlssfg.rs:4446 & :4476, both DLSSG.Backbuffer (pictures.kept) and DLSSG.HUDLess
+  // are already in NON_PIXEL_SHADER_RESOURCE during DLSSG evaluate.
   dx12::Transition(list, g_fg_target.Get(), g_fg_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   g_fg_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
@@ -314,23 +398,33 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     gi.reset = Param<unsigned int>(params, "DLSSG.Reset", 0u) != 0u;
   }
 
-  const bool ran = graph::Execute(list, dev.Get(), input_srv, g_fg_target.Get(), w, h, sd.Format, gi);
-  if (!src_is_hudless) {
-    dx12::Transition(list, g_fg_src.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  const bool ran = graph::Execute(list, dev.Get(), src_tex, g_fg_target.Get(), w, h, sd.Format, gi);
+  if (!ran) {
+    dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+    g_fg_state = D3D12_RESOURCE_STATE_GENERIC_READ;
+    return;
   }
-  dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+
+  // Copy NR result directly back into fg_back (Shown::Kept presents pictures.kept verbatim).
+  dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  list->CopyResource(fg_back, g_fg_target.Get());
+  dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ);
   g_fg_state = D3D12_RESOURCE_STATE_GENERIC_READ;
-  if (!ran) return;
 
   g_fg_ready.store(true, std::memory_order_release);
-  g_fg_back_token = ++g_serial;
-  dx12::SetObjectTag(fg_back, g_fg_back_token);
   g_fg_last_tick_ms = GetTickCount64();
-  g_route = src_is_hudless ? "Before-FG (DLSSG.HUDLess SRV)" : "Before-FG (DLSSG.Backbuffer Copy)";
+  g_route = hudless_match ? "Before-FG (In-Place Backbuffer + HUDLess)" : "Before-FG (In-Place Backbuffer)";
   if (!g_fg_logged.exchange(true, std::memory_order_relaxed)) {
     log::Infof("active route: {} ({}x{}, fmt={})", g_route, w, h, static_cast<int>(sd.Format));
   }
-  ApplyFgSwap(params, fg_back, fg_hudless, g_fg_target.Get(), guard);
+  if (hudless_match) {
+    guard.params = params;
+    guard.orig_hudless = fg_hudless;
+    params->Set("DLSSG.HUDLess", g_fg_target.Get());
+    guard.swapped_hudless = true;
+  }
 }
 
 NVSDK_NGX_Result NVSDK_CONV HookCreate(ID3D12GraphicsCommandList* list, NVSDK_NGX_Feature id, NVSDK_NGX_Parameter* params, NVSDK_NGX_Handle** out) {
@@ -404,16 +498,24 @@ HMODULE WINAPI HookLoadLib(LPCWSTR name, HANDLE file, DWORD flags) {
 }
 
 bool EnsurePresentList(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
-  if (!g_pres_alloc || !g_pres_list || !g_pres_fence || !dx12::VerifySameUnderlying(dev, g_pres_dev)) {
-    g_pres_alloc.Reset(); g_pres_list.Reset(); g_pres_fence.Reset();
+  if (!g_pres_ring[0].alloc || !g_pres_list || !g_pres_fence || !g_pres_event || g_pres_dev != dev) {
+    DrainPresentFenceLocked(1000);
+    for (auto& s : g_pres_ring) { s.alloc.Reset(); s.fence_val = 0; }
+    g_pres_list.Reset(); g_pres_fence.Reset();
     g_pres_src.Reset(); g_pres_dst.Reset();
-    g_pres_dev = dev;
-    if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&g_pres_alloc)))) return false;
-    if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_pres_alloc.Get(), nullptr, IID_PPV_ARGS(&g_pres_list)))) return false;
+    g_pres_val = 0; g_pres_idx = 0;
+    if (!g_pres_event) g_pres_event = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    if (!g_pres_event) return false;
+    for (auto& s : g_pres_ring) {
+      if (FAILED(dev->CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT, IID_PPV_ARGS(&s.alloc)))) return false;
+    }
+    if (FAILED(dev->CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, g_pres_ring[0].alloc.Get(), nullptr, IID_PPV_ARGS(&g_pres_list)))) return false;
     g_pres_list->Close();
     if (FAILED(dev->CreateFence(0, D3D12_FENCE_FLAG_NONE, IID_PPV_ARGS(&g_pres_fence)))) return false;
+    g_pres_dev = dev;
   }
   if (!g_pres_src || !g_pres_dst || g_pres_w != w || g_pres_h != h || g_pres_fmt != fmt) {
+    DrainPresentFenceLocked(1000);
     g_pres_src = dx12::CreateTex2D(dev, w, h, fmt, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, L"QCN Pres Src");
     g_pres_dst = dx12::CreateTex2D(dev, w, h, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN Pres Dst");
     g_pres_w = w; g_pres_h = h; g_pres_fmt = fmt;
@@ -440,65 +542,87 @@ void Remove() {
   MH_DisableHook(MH_ALL_HOOKS);
 }
 
-void OnDestroyDevice(ID3D12Device* device) {
+void OnDestroyDevice(ID3D12Device* native_device) {
   std::scoped_lock lock(g_mutex);
-  g_fg_src.Reset(); g_fg_target.Reset(); g_fg_ready.store(false, std::memory_order_release);
-  g_fg_back_token = 0; g_fg_last_tick_ms = 0;
-  g_pres_alloc.Reset(); g_pres_list.Reset(); g_pres_fence.Reset(); g_pres_src.Reset(); g_pres_dst.Reset();
+  // Ignore teardown of unrelated temporary/probe devices (e.g. 64x64 capability probes).
+  if (g_pres_dev && native_device && !dx12::VerifySameUnderlying(native_device, g_pres_dev)) return;
+  DrainPresentFenceLocked(1000);
+  g_fg_target.Reset();
+  g_fg_state = D3D12_RESOURCE_STATE_COMMON;
+  g_fg_w = g_fg_h = 0;
+  g_fg_fmt = DXGI_FORMAT_UNKNOWN;
+  g_fg_ready.store(false, std::memory_order_release);
+  g_fg_logged.store(false, std::memory_order_relaxed);
+  g_fg_bypass_logged.store(false, std::memory_order_relaxed);
+  g_proxy_logged.store(false, std::memory_order_relaxed);
+  g_fg_last_tick_ms = 0;
+  for (auto& s : g_pres_ring) { s.alloc.Reset(); s.fence_val = 0; }
+  g_pres_list.Reset(); g_pres_fence.Reset(); g_pres_src.Reset(); g_pres_dst.Reset();
+  if (g_pres_event) { CloseHandle(g_pres_event); g_pres_event = nullptr; }
+  g_pres_val = 0; g_pres_idx = 0;
+  g_pres_w = g_pres_h = 0; g_pres_fmt = DXGI_FORMAT_UNKNOWN;
   g_pres_dev = nullptr;
   for (auto& g : g_guides) { g.mv.Reset(); g.depth.Reset(); g.valid = false; }
-  graph::Shutdown(device);
-  ngx::ResetDevice(device);
+  g_copier.Reset();
+  graph::Shutdown(native_device);
+  ngx::ResetDevice(native_device);
 }
 
-void OnPresent(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* backbuffer) {
-  if (!device || !queue || !backbuffer || !GetSettings().enabled) return;
+void OnPresent(const void* api_device, ID3D12Device* native_device,
+               const void* api_queue, ID3D12CommandQueue* native_queue,
+               ID3D12Resource* backbuffer) {
+  if (!native_device || !native_queue || !backbuffer || !GetSettings().enabled) return;
   const D3D12_RESOURCE_DESC bd = backbuffer->GetDesc();
   const uint32_t w = static_cast<uint32_t>(bd.Width), h = bd.Height;
-  if (w < 64 || h < 64 || !dx12::IsCopyableFormat(bd.Format)) return;
+  if (w < kMinFrameDim || h < kMinFrameDim || !dx12::IsCopyableFormat(bd.Format)) return;
 
+  const dx12::ProxyPair proxy = dx12::ResolveReShadeProxy(api_device, native_device, api_queue, native_queue);
   std::scoped_lock lock(g_mutex);
+  if (!g_proxy_logged.exchange(true, std::memory_order_relaxed)) {
+    log::Infof("present device resolved: {} (wrapped={}, queue_wrapped={})",
+               log::Ptr(proxy.device), proxy.device_wrapped ? "yes" : "no", proxy.queue_wrapped ? "yes" : "no");
+  }
+  if (g_pres_dev && !dx12::VerifySameUnderlying(proxy.device, g_pres_dev)) return;
+
   const bool fg_active = (g_fg_last_tick_ms != 0 && (GetTickCount64() - g_fg_last_tick_ms) < 500ULL);
   if (fg_active) {
-    // Before-FG owns the frame pipeline: only copy g_fg_target if this Present is the real frame,
-    // never overwriting DLSS-G's interpolated frames.
-    if (!g_fg_ready.load(std::memory_order_acquire) || !g_fg_target || g_fg_back_token == 0) return;
-    if (g_fg_w != w || g_fg_h != h || g_fg_fmt != bd.Format) return;
-    uint64_t tag = 0;
-    if (!dx12::GetObjectTag(backbuffer, tag) || tag != g_fg_back_token) return;
-  }
-  if (!EnsurePresentList(device, w, h, bd.Format)) return;
-  if (g_pres_val != 0 && g_pres_fence->GetCompletedValue() < g_pres_val) return;
-  if (FAILED(g_pres_alloc->Reset()) || FAILED(g_pres_list->Reset(g_pres_alloc.Get(), nullptr))) return;
-
-  if (fg_active) {
-    g_fg_ready.store(false, std::memory_order_release);
-    dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_DEST);
-    g_pres_list->CopyResource(backbuffer, g_fg_target.Get());
-    dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-  } else if (graph::Init(device)) {
-    dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
-    g_pres_list->CopyResource(g_pres_src.Get(), backbuffer);
-    dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    dx12::Transition(g_pres_list.Get(), g_pres_src.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    const graph::GuideInput gi = PickNewestGuideLocked(w, h);
-    const bool ran = graph::Execute(g_pres_list.Get(), device, g_pres_src.Get(), g_pres_dst.Get(), w, h, bd.Format, gi);
-    dx12::Transition(g_pres_list.Get(), g_pres_src.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
-    if (ran) {
-      dx12::Transition(g_pres_list.Get(), g_pres_dst.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-      g_pres_list->CopyResource(backbuffer, g_pres_dst.Get());
-      dx12::Transition(g_pres_list.Get(), g_pres_dst.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-      g_route = "Present (Fallback)";
-    }
-    dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
-  } else {
-    g_pres_list->Close();
+    // Before-FG already wrote NR into fg_back and HUDLess; never double-run or overwrite interpolated frames.
     return;
   }
+
+  if (!graph::Init(proxy.device)) return;
+  if (!EnsurePresentList(proxy.device, w, h, bd.Format)) return;
+
+  PresSlot& slot = g_pres_ring[g_pres_idx % kPresRing];
+  if (slot.fence_val != 0 && g_pres_fence->GetCompletedValue() < slot.fence_val) {
+    if (SUCCEEDED(g_pres_fence->SetEventOnCompletion(slot.fence_val, g_pres_event))) {
+      WaitForSingleObject(g_pres_event, 2000);
+    }
+  }
+  if (FAILED(slot.alloc->Reset()) || FAILED(g_pres_list->Reset(slot.alloc.Get(), nullptr))) return;
+
+  dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  g_pres_list->CopyResource(g_pres_src.Get(), backbuffer);
+  dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  dx12::Transition(g_pres_list.Get(), g_pres_src.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  const graph::GuideInput gi = PickNewestGuideLocked(w, h);
+  const bool ran = graph::Execute(g_pres_list.Get(), proxy.device, g_pres_src.Get(), g_pres_dst.Get(), w, h, bd.Format, gi);
+  dx12::Transition(g_pres_list.Get(), g_pres_src.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+  if (ran) {
+    dx12::Transition(g_pres_list.Get(), g_pres_dst.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    g_pres_list->CopyResource(backbuffer, g_pres_dst.Get());
+    dx12::Transition(g_pres_list.Get(), g_pres_dst.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    g_route = proxy.device_wrapped ? "Present (Proxy)" : "Present (Fallback)";
+  }
+  dx12::Transition(g_pres_list.Get(), backbuffer, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PRESENT);
+
   if (FAILED(g_pres_list->Close())) return;
   ID3D12CommandList* lists[] = {g_pres_list.Get()};
-  queue->ExecuteCommandLists(1, lists);
-  queue->Signal(g_pres_fence.Get(), ++g_pres_val);
+  proxy.queue->ExecuteCommandLists(1, lists);
+  if (SUCCEEDED(proxy.queue->Signal(g_pres_fence.Get(), ++g_pres_val))) {
+    slot.fence_val = g_pres_val;
+  }
+  ++g_pres_idx;
 }
 
 std::string ActiveRoute() {

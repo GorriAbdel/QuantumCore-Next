@@ -232,7 +232,7 @@ bool EnsureLoadedAndBound(ID3D12Device* device) {
   std::scoped_lock lock(g_mutex);
   if (!LoadLocked()) return false;
   if (g_state == State::Bound && g_bound_device != nullptr) {
-    return dx12::VerifySameUnderlying(device, g_bound_device);
+    return device == g_bound_device;
   }
   const std::wstring dir = ModuleDir(g_runtime).wstring();
   const NVSDK_NGX_Result r = g_init_ext(kAppId, dir.c_str(), device, kInitApiVersion, nullptr);
@@ -250,7 +250,7 @@ bool EnsureLoadedAndBound(ID3D12Device* device) {
 void ResetDevice(ID3D12Device* device) {
   std::scoped_lock lock(g_mutex);
   if (g_state != State::Bound || g_bound_device == nullptr) return;
-  if (device != nullptr && !dx12::VerifySameUnderlying(device, g_bound_device)) return;
+  if (device != nullptr && device != g_bound_device && !dx12::VerifySameUnderlying(device, g_bound_device)) return;
   g_bound_device->Release();
   g_bound_device = nullptr;
   g_state = State::Loaded;

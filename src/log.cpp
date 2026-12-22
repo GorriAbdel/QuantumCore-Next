@@ -8,8 +8,7 @@ namespace qcn::log {
 namespace {
 
 void Emit(reshade::log::level lvl, std::string_view msg) {
-  std::string line("[QuantumCore-Next] ");
-  line.append(msg);
+  std::string line(msg);
   reshade::log::message(lvl, line.c_str());
 }
 

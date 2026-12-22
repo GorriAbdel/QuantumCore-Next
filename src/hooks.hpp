@@ -7,10 +7,12 @@ namespace qcn::hooks {
 
 void Install();
 void Remove();
-void OnDestroyDevice(ID3D12Device* device);
+void OnDestroyDevice(ID3D12Device* native_device);
 
-// Called from ReShade present event (Path C fallback, or copies g_fg_target when Before-FG already evaluated this frame).
-void OnPresent(ID3D12Device* device, ID3D12CommandQueue* queue, ID3D12Resource* backbuffer);
+// Called from ReShade present event (resolves ReShade proxy device/queue, skips when Before-FG owns frames).
+void OnPresent(const void* api_device, ID3D12Device* native_device,
+               const void* api_queue, ID3D12CommandQueue* native_queue,
+               ID3D12Resource* backbuffer);
 
 std::string ActiveRoute();
 

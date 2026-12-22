@@ -7,6 +7,8 @@
 #include <cmath>
 #include <cstring>
 #include <mutex>
+#include <utility>
+#include <vector>
 
 #include "dx12_util.hpp"
 #include "log.hpp"
@@ -53,6 +55,7 @@ struct State {
   std::array<ComPtr<ID3D12Resource>, 2> low_in, low_out;
   std::array<uint32_t, 2> low_w{}, low_h{};
   std::array<FeatureSlot, 3> feat;
+  std::vector<std::pair<uint32_t, FeatureSlot>> retired_features;
 
   bool logged_guides = false;
   GraphStatus status;
@@ -66,6 +69,23 @@ void ReleaseFeature(FeatureSlot& f) {
   if (f.params) { ngx::DestroyParameters(f.params); f.params = nullptr; }
   f.w = f.h = 0;
   f.network = 0;
+}
+
+void RetireFeature(FeatureSlot& f) {
+  if (f.handle || f.params) {
+    g_state.retired_features.emplace_back(16u, f);
+    f = {};
+  }
+}
+
+void TickRetiredFeatures() {
+  std::erase_if(g_state.retired_features, [](auto& entry) {
+    if (entry.first == 0 || --entry.first == 0) {
+      ReleaseFeature(entry.second);
+      return true;
+    }
+    return false;
+  });
 }
 
 bool MakePso(ID3D12Device* dev, const uint8_t* bytes, size_t size, ComPtr<ID3D12PipelineState>& out) {
@@ -92,10 +112,11 @@ void CreateUav(ID3D12Device* dev, D3D12_CPU_DESCRIPTOR_HANDLE dst, ID3D12Resourc
   dev->CreateUnorderedAccessView(res, nullptr, &d, dst);
 }
 
-void Dispatch(ID3D12GraphicsCommandList* list, ID3D12Device* dev, ID3D12PipelineState* pso,
+void Dispatch(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso,
               const Constants& cb, ID3D12Resource* out0,
               ID3D12Resource* in0, ID3D12Resource* in1 = nullptr,
               ID3D12Resource* in2 = nullptr, ID3D12Resource* mv = nullptr) {
+  ID3D12Device* dev = g_state.device;
   const uint32_t base = g_state.desc.AllocateBlock(10);
   CreateUav(dev, g_state.desc.Cpu(base + 0), out0);
   CreateUav(dev, g_state.desc.Cpu(base + 1), nullptr);
@@ -148,7 +169,7 @@ bool EnsureLowResources(ID3D12Device* dev, uint32_t idx, uint32_t w, uint32_t h)
 bool EnsureFeature(ID3D12GraphicsCommandList* list, int pass, uint32_t w, uint32_t h, int network) {
   FeatureSlot& f = g_state.feat[pass];
   if (f.handle && f.w == w && f.h == h && f.network == network) return true;
-  ReleaseFeature(f);
+  RetireFeature(f);
   f.params = ngx::AllocateParameters();
   if (!f.params) return false;
   f.params->Set(ngx::keys::NGX_WIDTH, w);
@@ -221,7 +242,8 @@ bool RunNrPass(ID3D12GraphicsCommandList* list, int pass, ID3D12Resource* in_res
 
 bool Init(ID3D12Device* device) {
   std::scoped_lock lock(g_mutex);
-  if (g_state.device && dx12::VerifySameUnderlying(device, g_state.device) && g_state.root) return true;
+  if (!device) return false;
+  if (g_state.device) return device == g_state.device && g_state.root != nullptr;
   if (!ngx::EnsureLoadedAndBound(device)) return false;
 
   if (FAILED(device->CreateRootSignature(0, QCN_ENCODE, sizeof(QCN_ENCODE), IID_PPV_ARGS(&g_state.root)))) {
@@ -247,10 +269,17 @@ bool Init(ID3D12Device* device) {
   return true;
 }
 
+bool MatchesDevice(ID3D12Device* device) {
+  std::scoped_lock lock(g_mutex);
+  return g_state.device != nullptr && device == g_state.device;
+}
+
 void Shutdown(ID3D12Device* device) {
   std::scoped_lock lock(g_mutex);
-  if (device && g_state.device && !dx12::VerifySameUnderlying(device, g_state.device)) return;
+  if (device && g_state.device && device != g_state.device && !dx12::VerifySameUnderlying(device, g_state.device)) return;
   for (auto& f : g_state.feat) ReleaseFeature(f);
+  for (auto& entry : g_state.retired_features) ReleaseFeature(entry.second);
+  g_state.retired_features.clear();
   for (auto& r : g_state.full) r.Reset();
   g_state.rim_h.Reset(); g_state.rim_v.Reset(); g_state.delta.Reset();
   for (auto& r : g_state.low_in) r.Reset();
@@ -273,7 +302,7 @@ bool CopyGuide(ID3D12GraphicsCommandList* list, ID3D12Device* device,
                uint32_t w, uint32_t h, bool is_depth) {
   if (!list || !device || !src_srv || !dst_uav || w == 0 || h == 0) return false;
   std::scoped_lock lock(g_mutex);
-  if (!g_state.root || !g_state.pso_copy_guide || !dx12::VerifySameUnderlying(device, g_state.device)) return false;
+  if (!g_state.root || !g_state.pso_copy_guide || device != g_state.device) return false;
   Constants cb = {};
   cb.srcW = w; cb.srcH = h;
   cb.dstW = w; cb.dstH = h;
@@ -281,7 +310,7 @@ bool CopyGuide(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   ID3D12DescriptorHeap* heaps[] = {g_state.desc.Heap()};
   list->SetDescriptorHeaps(1, heaps);
   list->SetComputeRootSignature(g_state.root.Get());
-  Dispatch(list, device, g_state.pso_copy_guide.Get(), cb, dst_uav,
+  Dispatch(list, g_state.pso_copy_guide.Get(), cb, dst_uav,
            is_depth ? src_srv : nullptr, nullptr, nullptr, is_depth ? nullptr : src_srv);
   return true;
 }
@@ -289,12 +318,13 @@ bool CopyGuide(ID3D12GraphicsCommandList* list, ID3D12Device* device,
 bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
              ID3D12Resource* input_srv, ID3D12Resource* output_uav,
              uint32_t w, uint32_t h, DXGI_FORMAT fmt, const GuideInput& guides) {
-  if (!list || !device || !input_srv || !output_uav || w < 64 || h < 64) return false;
+  if (!list || !device || !input_srv || !output_uav || w < 256 || h < 256) return false;
   const Settings s = GetSettings();
   if (!s.enabled) return false;
   std::scoped_lock lock(g_mutex);
-  if (!g_state.root || !EnsureFullResources(device, w, h)) return false;
+  if (!g_state.root || device != g_state.device || !EnsureFullResources(device, w, h)) return false;
   g_state.graveyard.Tick();
+  TickRetiredFeatures();
 
   const bool is_sdr = !dx12::IsHdrFormat(fmt);
   Constants base = {};
@@ -330,7 +360,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   list->SetComputeRootSignature(g_state.root.Get());
 
   // 1. Encode input -> W0
-  Dispatch(list, device, g_state.pso_encode.Get(), base, g_state.full[0].Get(), input_srv);
+  Dispatch(list, g_state.pso_encode.Get(), base, g_state.full[0].Get(), input_srv);
   dx12::UavBarrier(list, g_state.full[0].Get());
 
   // 2. Pass 1 (always native)
@@ -359,7 +389,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       Constants sh = base;
       sh.srcW = w; sh.srcH = h; sh.dstW = pw; sh.dstH = ph;
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      Dispatch(list, device, g_state.pso_shrink.Get(), sh, g_state.low_in[idx].Get(), cur);
+      Dispatch(list, g_state.pso_shrink.Get(), sh, g_state.low_in[idx].Get(), cur);
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       dx12::UavBarrier(list, g_state.low_in[idx].Get());
       if (!RunNrPass(list, p, g_state.low_in[idx].Get(), g_state.low_out[idx].Get(), pw, ph, s.pass[p], s, guides, guides.reset)) return false;
@@ -371,7 +401,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       dx12::Transition(list, g_state.low_in[idx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       dx12::Transition(list, g_state.low_out[idx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      Dispatch(list, device, g_state.pso_resolve.Get(), hr, spare, cur, g_state.low_in[idx].Get(), g_state.low_out[idx].Get());
+      Dispatch(list, g_state.pso_resolve.Get(), hr, spare, cur, g_state.low_in[idx].Get(), g_state.low_out[idx].Get());
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       dx12::Transition(list, g_state.low_in[idx].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       dx12::Transition(list, g_state.low_out[idx].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -388,19 +418,19 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
 
   if (base.rimGain > 0.f) {
     Constants bh = base; bh.flags = (base.flags & 1u) | 2u;          // horiz, subMode (A-B)
-    Dispatch(list, device, g_state.pso_rim_blur.Get(), bh, g_state.rim_h.Get(), g_state.full[0].Get(), cur, g_state.full[0].Get());
+    Dispatch(list, g_state.pso_rim_blur.Get(), bh, g_state.rim_h.Get(), g_state.full[0].Get(), cur, g_state.full[0].Get());
     dx12::Transition(list, g_state.rim_h.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Constants bv = base; bv.flags = (base.flags & 1u) | 4u;          // vert, copy mode
-    Dispatch(list, device, g_state.pso_rim_blur.Get(), bv, g_state.rim_v.Get(), g_state.full[0].Get(), g_state.rim_h.Get());
+    Dispatch(list, g_state.pso_rim_blur.Get(), bv, g_state.rim_v.Get(), g_state.full[0].Get(), g_state.rim_h.Get());
     dx12::Transition(list, g_state.rim_h.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Dispatch(list, device, g_state.pso_rim_fix.Get(), base, g_state.delta.Get(), g_state.full[0].Get(), cur, g_state.rim_v.Get(), guides.motion);
+    Dispatch(list, g_state.pso_rim_fix.Get(), base, g_state.delta.Get(), g_state.full[0].Get(), cur, g_state.rim_v.Get(), guides.motion);
     dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   } else {
-    Dispatch(list, device, g_state.pso_rim_fix.Get(), base, g_state.delta.Get(), g_state.full[0].Get(), cur, nullptr, nullptr);
+    Dispatch(list, g_state.pso_rim_fix.Get(), base, g_state.delta.Get(), g_state.full[0].Get(), cur, nullptr, nullptr);
   }
   dx12::Transition(list, g_state.delta.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  Dispatch(list, device, g_state.pso_compose.Get(), base, output_uav, g_state.full[0].Get(), g_state.delta.Get());
+  Dispatch(list, g_state.pso_compose.Get(), base, output_uav, g_state.full[0].Get(), g_state.delta.Get());
 
   dx12::Transition(list, g_state.delta.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   dx12::Transition(list, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);

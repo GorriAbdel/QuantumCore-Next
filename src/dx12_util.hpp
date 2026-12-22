@@ -14,6 +14,18 @@ bool VerifySameUnderlying(ID3D12Object* a, ID3D12Object* b);
 bool SetObjectTag(ID3D12Object* obj, uint64_t tag);
 bool GetObjectTag(ID3D12Object* obj, uint64_t& out_tag);
 
+struct ProxyPair {
+  ID3D12Device* device = nullptr;
+  ID3D12CommandQueue* queue = nullptr;
+  bool device_wrapped = false;
+  bool queue_wrapped = false;
+};
+
+// Resolves ReShade's D3D12 wrapper pointers from its api::device / api::command_queue handles so
+// descriptor heaps created on our device match ReShade-proxied command lists. Falls back to native.
+ProxyPair ResolveReShadeProxy(const void* api_device, ID3D12Device* native_device,
+                              const void* api_queue, ID3D12CommandQueue* native_queue);
+
 bool IsCopyableFormat(DXGI_FORMAT fmt);
 DXGI_FORMAT TypedViewFormat(DXGI_FORMAT fmt);
 bool IsHdrFormat(DXGI_FORMAT fmt);

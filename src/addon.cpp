@@ -27,7 +27,7 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
   auto* d12_dev = reinterpret_cast<ID3D12Device*>(dev->get_native());
   auto* d12_q = reinterpret_cast<ID3D12CommandQueue*>(queue->get_native());
   auto* back = reinterpret_cast<ID3D12Resource*>(swapchain->get_current_back_buffer().handle);
-  qcn::hooks::OnPresent(d12_dev, d12_q, back);
+  qcn::hooks::OnPresent(dev, d12_dev, queue, d12_q, back);
 }
 
 }  // namespace

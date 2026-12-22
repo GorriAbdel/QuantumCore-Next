@@ -25,6 +25,7 @@ struct GraphStatus {
 };
 
 bool Init(ID3D12Device* device);
+bool MatchesDevice(ID3D12Device* device);
 void Shutdown(ID3D12Device* device);
 
 // Zero-barrier SRV->UAV copy for game-owned motion vectors (is_depth=false) or depth (is_depth=true).

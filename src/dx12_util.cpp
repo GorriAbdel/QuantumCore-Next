@@ -1,5 +1,8 @@
 #include "dx12_util.hpp"
 
+#include <Windows.h>
+#include <wrl/client.h>
+
 #include <mutex>
 
 namespace qcn::dx12 {
@@ -10,6 +13,38 @@ constexpr GUID kIdentityGuid = {0x7d5f24b1, 0x4c8e, 0x4e93, {0xa8, 0x11, 0x2d, 0
 // {92A4C713-6E1F-4B58-9C3D-48E7A120D5B6}
 constexpr GUID kTagGuid = {0x92a4c713, 0x6e1f, 0x4b58, {0x9c, 0x3d, 0x48, 0xe7, 0xa1, 0x20, 0xd5, 0xb6}};
 std::mutex g_identity_mutex;
+
+bool IsReadableMemory(const void* ptr, size_t bytes) {
+  if (ptr == nullptr) return false;
+  const uintptr_t addr = reinterpret_cast<uintptr_t>(ptr);
+  if (addr < 0x10000u || (addr & (alignof(void*) - 1u)) != 0u) return false;
+  MEMORY_BASIC_INFORMATION mbi = {};
+  if (VirtualQuery(ptr, &mbi, sizeof(mbi)) != sizeof(mbi)) return false;
+  if (mbi.State != MEM_COMMIT || (mbi.Protect & PAGE_GUARD) != 0u) return false;
+  const DWORD prot = mbi.Protect & 0xFFu;
+  const bool readable = prot == PAGE_READONLY || prot == PAGE_READWRITE || prot == PAGE_WRITECOPY ||
+                        prot == PAGE_EXECUTE_READ || prot == PAGE_EXECUTE_READWRITE || prot == PAGE_EXECUTE_WRITECOPY;
+  if (!readable) return false;
+  const uintptr_t end = reinterpret_cast<uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+  return end >= addr && (end - addr) >= bytes;
+}
+
+HMODULE ModuleFromAddr(const void* addr) {
+  HMODULE mod = nullptr;
+  if (!addr) return nullptr;
+  if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                          reinterpret_cast<LPCWSTR>(addr), &mod)) {
+    return nullptr;
+  }
+  return mod;
+}
+
+bool SameVtableModule(const void* obj, HMODULE expected_mod) {
+  if (!expected_mod || !IsReadableMemory(obj, sizeof(void*))) return false;
+  void* const* vtbl = *reinterpret_cast<void* const* const*>(obj);
+  if (!IsReadableMemory(vtbl, sizeof(void*) * 3u)) return false;
+  return ModuleFromAddr(vtbl[0]) == expected_mod;
+}
 
 }  // namespace
 
@@ -36,6 +71,49 @@ bool GetObjectTag(ID3D12Object* obj, uint64_t& out_tag) {
   if (obj == nullptr) return false;
   UINT sz = sizeof(out_tag);
   return SUCCEEDED(obj->GetPrivateData(kTagGuid, &sz, &out_tag)) && sz == sizeof(out_tag);
+}
+
+ProxyPair ResolveReShadeProxy(const void* api_device, ID3D12Device* native_device,
+                              const void* api_queue, ID3D12CommandQueue* native_queue) {
+  using Microsoft::WRL::ComPtr;
+  ProxyPair out;
+  out.device = native_device;
+  out.queue = native_queue;
+  if (!api_device || !native_device || !IsReadableMemory(api_device, sizeof(void*))) return out;
+  void* const* api_vtbl = *reinterpret_cast<void* const* const*>(api_device);
+  if (!IsReadableMemory(api_vtbl, sizeof(void*))) return out;
+  HMODULE rs_mod = ModuleFromAddr(api_vtbl[0]);
+  if (!rs_mod) return out;
+
+  const void* cand_dev = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(api_device) - sizeof(void*));
+  ComPtr<ID3D12Device> qi_dev;
+  if (SameVtableModule(cand_dev, rs_mod)) {
+    if (SUCCEEDED(reinterpret_cast<IUnknown*>(const_cast<void*>(cand_dev))->QueryInterface(IID_PPV_ARGS(&qi_dev))) &&
+        qi_dev && qi_dev.Get() != native_device && SameVtableModule(qi_dev.Get(), rs_mod) &&
+        VerifySameUnderlying(native_device, qi_dev.Get())) {
+      out.device = qi_dev.Get();
+      out.device_wrapped = true;
+    }
+  }
+
+  if (api_queue && native_queue) {
+    const void* cand_q = reinterpret_cast<const void*>(reinterpret_cast<uintptr_t>(api_queue) - sizeof(void*));
+    ComPtr<ID3D12CommandQueue> qi_q;
+    if (SameVtableModule(cand_q, rs_mod)) {
+      if (SUCCEEDED(reinterpret_cast<IUnknown*>(const_cast<void*>(cand_q))->QueryInterface(IID_PPV_ARGS(&qi_q))) &&
+          qi_q && qi_q.Get() != native_queue && SameVtableModule(qi_q.Get(), rs_mod) &&
+          VerifySameUnderlying(native_queue, qi_q.Get())) {
+        ComPtr<ID3D12Device> q_dev;
+        const bool dev_match = SUCCEEDED(qi_q->GetDevice(IID_PPV_ARGS(&q_dev))) && q_dev &&
+                               (!out.device_wrapped || q_dev.Get() == out.device);
+        if (dev_match) {
+          out.queue = qi_q.Get();
+          out.queue_wrapped = true;
+        }
+      }
+    }
+  }
+  return out;
 }
 
 bool IsCopyableFormat(DXGI_FORMAT fmt) {
