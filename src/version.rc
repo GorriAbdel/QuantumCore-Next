@@ -1,0 +1,28 @@
+#include "version.hpp"
+
+1 VERSIONINFO
+ FILEVERSION QCN_VERSION_MAJOR,QCN_VERSION_MINOR,QCN_VERSION_PATCH,QCN_BUILD_NUMBER
+ PRODUCTVERSION QCN_VERSION_MAJOR,QCN_VERSION_MINOR,QCN_VERSION_PATCH,QCN_BUILD_NUMBER
+ FILEFLAGSMASK 0x3fL
+ FILEFLAGS 0x0L
+ FILEOS 0x40004L
+ FILETYPE 0x2L
+ FILESUBTYPE 0x0L
+BEGIN
+  BLOCK "StringFileInfo"
+  BEGIN
+    BLOCK "040904b0"
+    BEGIN
+      VALUE "FileDescription", "QuantumCore-Next DLSS 5 Neural Rendering Add-on"
+      VALUE "FileVersion", QCN_VERSION_STRING
+      VALUE "InternalName", "QuantumCoreNext.addon64"
+      VALUE "OriginalFilename", "QuantumCoreNext.addon64"
+      VALUE "ProductName", "QuantumCore-Next"
+      VALUE "ProductVersion", QCN_VERSION_LABEL
+    END
+  END
+  BLOCK "VarFileInfo"
+  BEGIN
+    VALUE "Translation", 0x409, 1200
+  END
+END

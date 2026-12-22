@@ -1,0 +1,80 @@
+name: QuantumCore-Next Build & Verify
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Fetch pinned dependencies
+        shell: bash
+        run: |
+          mkdir -p deps && cd deps
+          git clone -q --depth 1 -b v6.8.0 https://github.com/crosire/reshade.git reshade
+          git -C reshade submodule update --init --depth 1 deps/imgui
+          git clone -q https://github.com/TsudaKageyu/minhook.git minhook
+          git -C minhook checkout -q 8af6b4acae5a9388fd742b56fa79ece89d96f823
+          git clone -q --filter=blob:none --no-checkout https://github.com/NVIDIA/DLSS.git dlss
+          MSYS_NO_PATHCONV=1 git -C dlss sparse-checkout set --no-cone '/include/'
+          git -C dlss checkout -q 374959484e79a640feaba44c93ac8cfb0a03f5b5
+
+      - name: Compile HLSL shaders (DXC -WX -O3 -HV 2021)
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release download -R microsoft/DirectXShaderCompiler --pattern 'dxc_20*.zip' -D deps/dxc-zip
+          python -m zipfile -e "$(ls deps/dxc-zip/*.zip | head -1)" deps/dxc
+          test -f deps/dxc/bin/x64/dxc.exe
+          DXC="$PWD/deps/dxc/bin/x64/dxc.exe" PYTHON=python sh shaders/build.sh
+          test "$(grep -c 'inline constexpr' src/qcn_dxil.h)" -eq 7
+
+      - name: Build QuantumCoreNext.addon64 (MSVC Release /W4)
+        shell: pwsh
+        run: |
+          cmake -S . -B build -A x64
+          if ($LASTEXITCODE) { exit 1 }
+          cmake --build build --config Release
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: CPU math invariants
+        shell: pwsh
+        run: |
+          python tests/math_qcn.py
+          if ($LASTEXITCODE) { exit 1 }
+
+      - uses: ilammy/msvc-dev-cmd@v1
+
+      - name: D3D12 WARP shader verification
+        shell: pwsh
+        run: |
+          cl /std:c++20 /W4 /utf-8 /EHsc /Isrc tests/warp_qcn.cpp /Fe:warp_qcn.exe /link d3d12.lib dxgi.lib
+          if ($LASTEXITCODE) { exit 1 }
+          ./warp_qcn.exe
+          if ($LASTEXITCODE) { exit 1 }
+
+      - name: Package artifact
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force pkg | Out-Null
+          Copy-Item "build/Release/QuantumCoreNext.addon64" pkg/
+          Copy-Item README.md pkg/
+          Set-Content -Path pkg/BUILD.txt -Value $env:GITHUB_SHA -NoNewline
+          Compress-Archive -Path pkg/* -DestinationPath QuantumCoreNext-v0.1.0.zip -Force
+          (Get-FileHash QuantumCoreNext-v0.1.0.zip).Hash
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: QuantumCoreNext-v0.1.0
+          path: QuantumCoreNext-v0.1.0.zip
