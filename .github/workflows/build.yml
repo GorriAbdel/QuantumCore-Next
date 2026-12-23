@@ -38,7 +38,7 @@ jobs:
           python -m zipfile -e "$(ls deps/dxc-zip/*.zip | head -1)" deps/dxc
           test -f deps/dxc/bin/x64/dxc.exe
           DXC="$PWD/deps/dxc/bin/x64/dxc.exe" PYTHON=python sh shaders/build.sh
-          test "$(grep -c 'inline constexpr' src/qcn_dxil.h)" -eq 6
+          test "$(grep -c 'inline constexpr' src/qcn_dxil.h)" -eq 7
 
       - name: Build QuantumCoreNext.addon64 (MSVC Release /W4)
         shell: pwsh
@@ -71,10 +71,10 @@ jobs:
           Copy-Item "build/Release/QuantumCoreNext.addon64" pkg/
           Copy-Item README.md pkg/
           Set-Content -Path pkg/BUILD.txt -Value $env:GITHUB_SHA -NoNewline
-          Compress-Archive -Path pkg/* -DestinationPath QuantumCoreNext-v0.2.0.zip -Force
-          (Get-FileHash QuantumCoreNext-v0.2.0.zip).Hash
+          Compress-Archive -Path pkg/* -DestinationPath QuantumCoreNext-v0.3.0.zip -Force
+          (Get-FileHash QuantumCoreNext-v0.3.0.zip).Hash
 
       - uses: actions/upload-artifact@v4
         with:
-          name: QuantumCoreNext-v0.2.0
-          path: QuantumCoreNext-v0.2.0.zip
+          name: QuantumCoreNext-v0.3.0
+          path: QuantumCoreNext-v0.3.0.zip

@@ -10,9 +10,12 @@
 #include "version.hpp"
 
 extern "C" __declspec(dllexport) const char* NAME = "QuantumCore-Next";
-extern "C" __declspec(dllexport) const char* DESCRIPTION = "Clean-room DLSS 5 Neural Rendering add-on (Raw Guides + Zero-Hazard Before-FG + Live Flow/OptiScaler shaders).";
+extern "C" __declspec(dllexport) const char* DESCRIPTION =
+    "Clean-room DLSS 5 Neural Rendering add-on (Direct SDR, Smooth Dual-UAV HUD, Live Flow/OptiScaler, Phantom Carbon Noir UI).";
 
 namespace {
+
+bool g_menu_open = false;
 
 void OnDestroyDevice(reshade::api::device* dev) {
   if (!dev || dev->get_api() != reshade::api::device_api::d3d12) return;
@@ -30,22 +33,36 @@ void OnPresent(reshade::api::command_queue* queue, reshade::api::swapchain* swap
   qcn::hooks::OnPresent(dev, d12_dev, queue, d12_q, back);
 }
 
+bool OnOpenOverlay(reshade::api::effect_runtime*, bool open, reshade::api::input_source) {
+  g_menu_open = open;
+  return false;
+}
+
+void OnOverlay(reshade::api::effect_runtime* runtime) {
+  if (g_menu_open) qcn::ui::DrawFloatingPanel(runtime);
+}
+
 }  // namespace
 
 BOOL APIENTRY DllMain(HMODULE hModule, DWORD reason, LPVOID) {
   switch (reason) {
     case DLL_PROCESS_ATTACH:
       if (!reshade::register_addon(hModule)) return FALSE;
+      qcn::SetAddonModule(hModule);
       qcn::LoadSettings();
       qcn::hooks::Install();
       reshade::register_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::register_event<reshade::addon_event::present>(OnPresent);
-      reshade::register_overlay(nullptr, qcn::ui::DrawOverlay);
+      reshade::register_event<reshade::addon_event::reshade_open_overlay>(OnOpenOverlay);
+      reshade::register_event<reshade::addon_event::reshade_overlay>(OnOverlay);
+      reshade::register_overlay(nullptr, qcn::ui::DrawSettingsTab);
       qcn::log::Infof("loaded {}", QCN_VERSION_LABEL);
       break;
     case DLL_PROCESS_DETACH:
       qcn::hooks::Remove();
-      reshade::unregister_overlay(nullptr, qcn::ui::DrawOverlay);
+      reshade::unregister_overlay(nullptr, qcn::ui::DrawSettingsTab);
+      reshade::unregister_event<reshade::addon_event::reshade_overlay>(OnOverlay);
+      reshade::unregister_event<reshade::addon_event::reshade_open_overlay>(OnOpenOverlay);
       reshade::unregister_event<reshade::addon_event::present>(OnPresent);
       reshade::unregister_event<reshade::addon_event::destroy_device>(OnDestroyDevice);
       reshade::unregister_addon(hModule);

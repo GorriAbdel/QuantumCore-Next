@@ -8,7 +8,7 @@ OUT="$ROOT/src/qcn_dxil.h"
 TMP="$(mktemp -d)"
 trap 'rm -rf "$TMP"' EXIT
 
-ENTRIES="Encode Shrink HostResolve RimBlur ComposeFinish CopyGuide"
+ENTRIES="Encode Shrink HostResolve RimBlur SkinPost ComposeFinish CopyGuide"
 for e in $ENTRIES; do
   "$DXC" -WX -O3 -HV 2021 -T cs_6_0 -E "$e" "$DIR/qcn_core.hlsl" -Fo "$TMP/$e.dxil"
 done

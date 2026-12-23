@@ -405,8 +405,11 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     gi.depth = Param<ID3D12Resource*>(params, "DLSSG.Depth", nullptr);
     if (gi.depth) {
       const auto dd = gi.depth->GetDesc();
-      gi.d_w = Param<unsigned int>(params, "DLSSG.DepthSubrectWidth", static_cast<uint32_t>(dd.Width));
-      gi.d_h = Param<unsigned int>(params, "DLSSG.DepthSubrectHeight", dd.Height);
+      const uint32_t dw = static_cast<uint32_t>(dd.Width), dh = dd.Height;
+      gi.d_x = std::min<uint32_t>(Param<unsigned int>(params, "DLSSG.DepthSubrectBaseX", 0u), dw);
+      gi.d_y = std::min<uint32_t>(Param<unsigned int>(params, "DLSSG.DepthSubrectBaseY", 0u), dh);
+      gi.d_w = std::min<uint32_t>(Param<unsigned int>(params, "DLSSG.DepthSubrectWidth", dw), dw - gi.d_x);
+      gi.d_h = std::min<uint32_t>(Param<unsigned int>(params, "DLSSG.DepthSubrectHeight", dh), dh - gi.d_y);
     }
     gi.depth_inverted = Param<unsigned int>(params, "DLSSG.DepthInverted", 0u) != 0u;
     gi.reset = Param<unsigned int>(params, "DLSSG.Reset", 0u) != 0u;

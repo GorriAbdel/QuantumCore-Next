@@ -20,11 +20,14 @@ struct GuideInput {
 struct GraphStatus {
   bool active = false;
   int passes = 0;
+  bool pass_enabled[3] = {};
   uint32_t width = 0, height = 0;
   uint32_t pass_w[3] = {};
   uint32_t pass_h[3] = {};
   bool has_guides = false;
+  bool has_depth = false;
   bool hud_preserved = false;
+  bool hud_smooth = false;
   uint32_t mv_w = 0, mv_h = 0;
 };
 
@@ -32,18 +35,10 @@ bool Init(ID3D12Device* device);
 bool MatchesDevice(ID3D12Device* device);
 void Shutdown(ID3D12Device* device);
 
-// Zero-barrier SRV->UAV copy for game-owned motion vectors (is_depth=false) or depth (is_depth=true).
-// `dst_uav` MUST be in UNORDERED_ACCESS; `src_srv` is read directly without mutating its state.
 bool CopyGuide(ID3D12GraphicsCommandList* list, ID3D12Device* device,
                ID3D12Resource* src_srv, ID3D12Resource* dst_uav,
                uint32_t w, uint32_t h, bool is_depth);
 
-// Executes full QuantumCore-Next v0.2.0 pipeline:
-// Encode (COMPRESS + optional HUD delta) -> Pass 1 -> Passes 2..N (4-tap Shrink + NR + HostResolve)
-// -> quarter-res RimBlur (H+V) -> fused ComposeFinish (2-5px moving rim guard, low-light denoise,
-// Keep Colours, COMPRESS Restore, Prism, 10x10 LDS CAS, Grade, Compare Split, optional dual-UAV HUD preserve).
-// `hud_back_srv` (when dual-UAV HUD preserve is used) MUST be in NON_PIXEL_SHADER_RESOURCE on entry.
-// If `hud_back_uav == hud_back_srv`, Execute transitions it to UAV for ComposeFinish and restores NON_PIXEL_SHADER_RESOURCE.
 bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
              ID3D12Resource* input_srv, ID3D12Resource* output_uav,
              uint32_t w, uint32_t h, DXGI_FORMAT fmt, const GuideInput& guides,
@@ -51,5 +46,9 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
              ID3D12Resource* hud_back_uav = nullptr);
 
 GraphStatus GetStatus();
+
+void StartSkinCalibration();
+void ResetSkinCalibration();
+void GetCalibrationState(bool& active, float& progress);
 
 }  // namespace qcn::graph

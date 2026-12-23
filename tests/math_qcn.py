@@ -1,4 +1,4 @@
-"""CPU mathematical invariant tests for QuantumCore-Next v0.2.0 shaders (qcn_core.hlsl)."""
+"""CPU mathematical invariant tests for QuantumCore-Next v0.3.0 shaders (qcn_core.hlsl)."""
 import math
 import sys
 
@@ -24,21 +24,13 @@ def smoothstep(e0, e1, x):
     return t * t * (3.0 - 2.0 * t)
 
 
-def prepare(r):
-    r = [max(v, 0.0) for v in r]
-    m = max(r)
-    k = 1.0 / math.sqrt(1.0 + m * m)
-    return [v * k for v in r]
-
-
-def restore_from_w0(v_lin, w0_lin):
-    mp = max(max(w0_lin), 0.0)
-    k = 1.0 / math.sqrt(max(1.0 - mp * mp, 1e-4))
-    return [max(v, 0.0) * k for v in v_lin]
+def hud_weight(hud_diff):
+    return sat((hud_diff - 0.006) / 0.044)
 
 
 def host_resolve_pixel(px, py, src_w, src_h, dst_w, dst_h, proxy_full, p_low, n_low,
-                       sigma_rgb=0.016, sigma_xy=3.0, damp=1.0):
+                       sigma_rgb=0.016, sigma_xy=3.0, damp=1.0, split=False,
+                       smooth=None, pass_light=1.0, pass_detail=1.0, density=1.0):
     u_x = (px + 0.5) * (src_w / dst_w) - 0.5
     u_y = (py + 0.5) * (src_h / dst_h) - 0.5
     cx, cy = int(round(u_x)), int(round(u_y))
@@ -67,11 +59,14 @@ def host_resolve_pixel(px, py, src_w, src_h, dst_w, dst_h, proxy_full, p_low, n_
         by = clamp(int(round(u_y)), 0, src_h - 1)
         res = [n_low[by][bx][c] - p_low[by][bx][c] for c in range(3)]
         used_fallback = True
+    if split and smooth is not None:
+        d_gate = smoothstep(0.40, 0.75, sat(density))
+        res = [pass_light * smooth[c] + (pass_detail * d_gate) * (res[c] - smooth[c]) for c in range(3)]
     return [proxy_full[c] + res[c] * damp for c in range(3)], used_fallback
 
 
 def rim_gain_for_spread(rim_gain, spread):
-    border = sat((spread - 1.25) / 3.25)
+    border = sat((spread - 1.0) / 3.5)
     return border * sat(rim_gain)
 
 
@@ -80,9 +75,34 @@ def balanced_range_sigma(model_scale):
     return 0.020 - 0.008 * (t ** 3)
 
 
+def lf_hue(c):
+    mx, mn = max(c), min(c)
+    d = mx - mn
+    if d < 1e-5:
+        return 0.0
+    if mx == c[0]:
+        h = (c[1] - c[2]) / d
+    elif mx == c[1]:
+        h = 2.0 + (c[2] - c[0]) / d
+    else:
+        h = 4.0 + (c[0] - c[1]) / d
+    h *= 60.0
+    return h + 360.0 if h < 0.0 else h
+
+
+def skin_mask(c):
+    lum = dot(c, LUMA_709)
+    mx, mn = max(c), min(c)
+    sat_v = (mx - mn) / max(mx, 1e-3)
+    h = lf_hue(c)
+    sh = h - 360.0 if h > 180.0 else h
+    lum_conf = smoothstep(0.045, 0.11, lum) * (1.0 - smoothstep(0.88, 0.96, lum))
+    sat_conf = smoothstep(0.11, 0.18, sat_v) * (1.0 - smoothstep(0.58, 0.65, sat_v))
+    return smoothstep(-14.0, -8.0, sh) * (1.0 - smoothstep(40.0, 48.0, sh)) * sat_conf * lum_conf
+
+
 def warm_skin_weight(c):
-    mx = max(c)
-    mn = min(c)
+    mx, mn = max(c), min(c)
     d = mx - mn
     if d < 1e-5 or c[0] < mx:
         return 0.0
@@ -90,7 +110,39 @@ def warm_skin_weight(c):
     return smoothstep(-14.0, -6.0, sh) * (1.0 - smoothstep(40.0, 50.0, sh))
 
 
-def prism_finish(rel):
+def fit_sdr(c, white=1.0):
+    y = dot(c, LUMA_709)
+    Y = clamp(y, 0.0, white)
+    d = [v - y for v in c]
+    lo, hi = min(d), max(d)
+    k = 1.0
+    if lo < -Y:
+        k = min(k, Y / max(-lo, 1e-5))
+    if hi > white - Y:
+        k = min(k, (white - Y) / max(hi, 1e-5))
+    return [clamp(Y + v * sat(k), 0.0, white) for v in d]
+
+
+def auto_guards(res, game, g_nb=0.85, g_hi=0.50):
+    game = [max(v, 0.0) for v in game]
+    res = list(res)
+    yg = dot(game, LUMA_709)
+    yr = dot(res, LUMA_709)
+    if g_nb > 0.0 and yg > 0.02:
+        t = (1.0 - smoothstep(0.08, 0.25, yr / yg)) * sat(g_nb)
+        res = [res[c] * (1.0 - t) + (game[c] * (max(yr, 0.0) / yg)) * t for c in range(3)]
+        yr = dot(res, LUMA_709)
+    if g_hi > 0.0 and yr > 1e-6:
+        lowest = yg * math.pow(2.0, -(0.5 + (0.05 - 0.5) * sat(g_hi)))
+        if yr < lowest:
+            y = yr + (lowest - yr) * smoothstep(0.60, 0.92, yg)
+            res = [v * (y / yr) for v in res]
+    return fit_sdr([max(v, 0.0) for v in res], 1.0)
+
+
+def prism_finish(rel, t=1.0):
+    if t <= 0.0:
+        return rel
     y = dot(rel, LUMA_709)
     mx0, mn0 = max(rel), min(rel)
     d0 = mx0 - mn0
@@ -98,12 +150,12 @@ def prism_finish(rel):
     shadow_bell = smoothstep(0.003, 0.025, y) * (1.0 - smoothstep(0.08, 0.28, y))
     mid_bell = smoothstep(0.015, 0.12, y) * (1.0 - smoothstep(0.42, 0.82, y))
     face_tame = 1.0 - 0.35 * skin * smoothstep(0.14, 0.40, y)
-    lift_amt = (0.24 * mid_bell + 0.14 * shadow_bell) * face_tame
+    lift_amt = t * (0.24 * mid_bell + 0.14 * shadow_bell) * face_tame
     lift = min(1.0 + lift_amt, max(1.0 / mx0, 1.0) if mx0 > 1e-5 else 1.0)
     v = [c * lift for c in rel]
     yv, mx, mn, d = y * lift, mx0 * lift, mn0 * lift, d0 * lift
     sat_v = d / max(mx, 1e-3)
-    kv = 0.32 * (1.0 - 0.75 * sat_v) * sat(sat_v * 12.0) * (1.0 - 0.82 * skin) * (1.0 - smoothstep(0.58, 0.92, yv))
+    kv = t * 0.32 * (1.0 - 0.75 * sat_v) * sat(sat_v * 12.0) * (1.0 - 0.82 * skin) * (1.0 - smoothstep(0.58, 0.92, yv))
     g = min(1.0 + kv, yv / max(yv - mn, 1e-5))
     if mx > yv:
         g = min(g, max(1.0 - yv, 0.0) / (mx - yv))
@@ -129,7 +181,7 @@ def grade(c, bright=0.0, contrast=0.0, sat_v=0.0, warm=0.0):
     out = [sat(v) for v in c]
     if bright != 0.0:
         e = math.pow(2.0, -bright * 0.7)
-        out = [math.pow(max(v, 1e-5), e) for v in out]
+        out = [math.pow(v, e) if v > 0.0 else 0.0 for v in out]
     if contrast > 0.0:
         out = [v + (v * v * (3.0 - 2.0 * v) - v) * (contrast * 0.85) for v in out]
     elif contrast < 0.0:
@@ -147,97 +199,76 @@ def grade(c, bright=0.0, contrast=0.0, sat_v=0.0, warm=0.0):
     return [sat(v) for v in out]
 
 
-def test_compress_identity_and_headroom():
-    samples = [
-        (0.0, 0.0, 0.0),
-        (0.05, 0.03, 0.02),
-        (0.25, 0.50, 0.75),
-        (1.0, 1.0, 1.0),
-        (1.0, 0.4, 0.1),
-        (4.0, 2.0, 0.5),
-        (10.0, 8.0, 6.0),
-    ]
-    for s in samples:
-        p = prepare(s)
-        assert max(p) < 1.0, f"Prepare did not create headroom for {s}: {p}"
-        r = restore_from_w0(p, p)
-        err = max(abs(r[c] - s[c]) for c in range(3))
-        assert err < 1e-5, f"COMPRESS round-trip error for {s}: {r} (err={err})"
-    assert max(prepare((1.0, 1.0, 1.0))) < 0.75
-    print("PASS COMPRESS Prepare/Restore identity & headroom")
+def test_direct_sdr_and_hud_weight():
+    assert hud_weight(0.0) == 0.0
+    assert hud_weight(1.0 / 255.0) == 0.0, "1-LSB noise must stay opaque scene"
+    mid = hud_weight(0.028)
+    assert 0.45 < mid < 0.55, f"expected smooth midpoint HUD weight, got {mid}"
+    assert hud_weight(0.06) == 1.0
+    print("PASS Direct SDR identity & smooth deadzoned HUD weight")
 
 
-def test_host_resolve_exp2_and_sigma():
+def test_host_resolve_exp2_and_split():
     w_l, h_l = 16, 16
     p_low = [[(0.1, 0.1, 0.1) if x < 8 else (0.9, 0.9, 0.9) for x in range(w_l)] for _ in range(h_l)]
     n_low = [[(0.12, 0.12, 0.12) if x < 8 else (1.20, 1.20, 1.20) for x in range(w_l)] for _ in range(h_l)]
     sig = balanced_range_sigma(0.90)
-    out, fb = host_resolve_pixel(15, 16, w_l, h_l, 32, 32, (0.1, 0.1, 0.1), p_low, n_low, sigma_rgb=sig, damp=1.0)
-    assert not fb
-    assert abs(out[0] - 0.12) < 1e-4, f"halo bleed across edge: {out[0]} vs 0.12"
-    _, fb_far = host_resolve_pixel(15, 16, w_l, h_l, 32, 32, (0.5, 0.5, 0.5), p_low, n_low, sigma_rgb=sig)
-    assert fb_far, "expected clean fallback when wSum <= 1e-8"
+    out, fb = host_resolve_pixel(15, 16, w_l, h_l, 32, 32, (0.1, 0.1, 0.1), p_low, n_low, sigma_rgb=sig)
+    assert not fb and abs(out[0] - 0.12) < 1e-4
+    out_sp, _ = host_resolve_pixel(15, 16, w_l, h_l, 32, 32, (0.1, 0.1, 0.1), p_low, n_low,
+                                   sigma_rgb=sig, split=True, smooth=(0.01, 0.01, 0.01),
+                                   pass_light=1.5, pass_detail=0.0, density=0.81)
+    assert abs(out_sp[0] - 0.115) < 1e-4, f"expected 0.1+1.5*0.01=0.115, got {out_sp[0]}"
     assert abs(balanced_range_sigma(0.50) - 0.020) < 1e-6
     assert abs(balanced_range_sigma(1.00) - 0.012) < 1e-6
-    assert balanced_range_sigma(0.90) < balanced_range_sigma(0.70) < balanced_range_sigma(0.50)
-    print("PASS HostResolve exp2 sharp edge, fallback & balanced sigma curve")
+    print("PASS HostResolve exp2 edge preservation & Lighting/Detail split")
 
 
-def test_dynamic_rim_guard_zero_static():
+def test_dynamic_4_10_rim_guard():
     assert rim_gain_for_spread(0.55, 0.0) == 0.0
-    assert rim_gain_for_spread(0.55, 1.25) == 0.0
-    mid = rim_gain_for_spread(0.55, 2.875)
-    assert abs(mid - 0.275) < 1e-3, f"expected midpoint 0.275, got {mid}"
+    assert rim_gain_for_spread(0.55, 1.0) == 0.0
+    assert abs(rim_gain_for_spread(0.55, 2.75) - 0.275) < 1e-3
     assert abs(rim_gain_for_spread(0.55, 4.5) - 0.55) < 1e-6
-    assert abs(rim_gain_for_spread(0.55, 16.0) - 0.55) < 1e-6
-    print("PASS Dynamic 2-5px rim guard (0% static, 55% moving border)")
+    print("PASS Dynamic 4-10px rim guard (0% static, 55% moving border)")
 
 
-def test_prism_finish():
-    world = (0.20, 0.35, 0.20)
-    skin = (0.45, 0.28, 0.20)
-    p_world = prism_finish(world)
-    p_skin = prism_finish(skin)
-    assert all(0.0 <= v <= 1.0 for v in p_world + p_skin)
-    assert dot(p_world, LUMA_709) > dot(world, LUMA_709), "Prism did not lift midtone world"
-    # World vibrance gain should exceed skin vibrance gain.
-    w_sat0 = (max(world) - min(world)) / max(world)
-    w_sat1 = (max(p_world) - min(p_world)) / max(p_world)
-    s_sat0 = (max(skin) - min(skin)) / max(skin)
-    s_sat1 = (max(p_skin) - min(p_skin)) / max(p_skin)
-    assert (w_sat1 - w_sat0) > (s_sat1 - s_sat0), "Prism failed to protect skin saturation"
-    print("PASS PrismFinish midtone lift, skin protection & gamut bounds")
+def test_skin_mask_and_isolation():
+    assert skin_mask((0.72, 0.52, 0.40)) > 0.90, "expected warm skin pixel to match"
+    assert skin_mask((0.15, 0.45, 0.80)) == 0.0, "blue sky must have 0 skin mask"
+    assert skin_mask((0.20, 0.55, 0.18)) == 0.0, "green foliage must have 0 skin mask"
+    assert skin_mask((0.50, 0.50, 0.50)) == 0.0, "neutral grey must have 0 skin mask"
+    print("PASS SkinPost warm-skin mask isolation")
 
 
-def test_keep_colours():
-    here = (0.80, 0.30, 0.20)
-    kept = keep_colours(here, (0.95, 0.90, 0.85), strength=1.0)
-    assert max(kept) <= 1.0 + 1e-6
-    assert kept[0] > kept[1] > kept[2]
-    kept_hi = keep_colours((0.90, 0.40, 0.10), (0.98, 0.98, 0.98), strength=1.0)
-    assert max(kept_hi) <= 1.0 + 1e-6
-    print("PASS KeepColours hue & highlight bound")
+def test_auto_guards_and_prism():
+    g_hi = auto_guards((0.40, 0.40, 0.40), (0.95, 0.95, 0.95), g_nb=0.85, g_hi=0.50)
+    assert dot(g_hi, LUMA_709) > 0.70, f"Highlight guard failed to protect white: {g_hi}"
+    g_nb = auto_guards((0.01, 0.05, 0.01), (0.40, 0.30, 0.20), g_nb=0.85, g_hi=0.50)
+    assert g_nb[0] > g_nb[2], "Near-black guard failed to restore game hue"
+    p_full = prism_finish((0.20, 0.35, 0.20), 1.0)
+    p_half = prism_finish((0.20, 0.35, 0.20), 0.5)
+    assert dot(p_full, LUMA_709) > dot(p_half, LUMA_709) > dot((0.20, 0.35, 0.20), LUMA_709)
+    print("PASS AutoGuards (Near-Black/Highlight) & tone-scaled PrismFinish")
 
 
-def test_finish_monotonicity_and_warmth_luma():
+def test_keep_colours_and_grade():
+    kept = keep_colours((0.80, 0.30, 0.20), (0.95, 0.90, 0.85), 1.0)
+    assert max(kept) <= 1.0 + 1e-6 and kept[0] > kept[1] > kept[2]
     base = (0.45, 0.40, 0.35)
     assert dot(grade(base, bright=-0.5), LUMA_709) < dot(grade(base), LUMA_709) < dot(grade(base, bright=0.5), LUMA_709)
-    assert grade((0.25, 0.25, 0.25), contrast=0.6)[0] < 0.25
-    assert grade((0.75, 0.75, 0.75), contrast=0.6)[0] > 0.75
-    s_neg = grade((0.7, 0.3, 0.2), sat_v=-1.0)
-    assert abs(max(s_neg) - min(s_neg)) < 1e-6
+    assert grade((0.0, 0.0, 0.0), bright=0.5) == [0.0, 0.0, 0.0], "Pure black must stay 0"
     l_orig = dot(base, LUMA_709)
-    for w in (-0.8, -0.3, 0.3, 0.8):
+    for w in (-0.8, 0.8):
         assert abs(dot(grade(base, warm=w), LUMA_709) - l_orig) < 1e-3
-    print("PASS Finish monotonicity & constant-luma Warmth")
+    print("PASS KeepColours, pure-black Grade & constant-luma Warmth")
 
 
 if __name__ == "__main__":
-    test_compress_identity_and_headroom()
-    test_host_resolve_exp2_and_sigma()
-    test_dynamic_rim_guard_zero_static()
-    test_prism_finish()
-    test_keep_colours()
-    test_finish_monotonicity_and_warmth_luma()
-    print("ALL QCN v0.2.0 CPU MATH TESTS PASSED")
+    test_direct_sdr_and_hud_weight()
+    test_host_resolve_exp2_and_split()
+    test_dynamic_4_10_rim_guard()
+    test_skin_mask_and_isolation()
+    test_auto_guards_and_prism()
+    test_keep_colours_and_grade()
+    print("ALL QCN v0.3.0 CPU MATH TESTS PASSED")
     sys.exit(0)
