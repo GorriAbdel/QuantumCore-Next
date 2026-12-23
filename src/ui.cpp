@@ -75,7 +75,8 @@ void ApplyVerticalChrome(ImDrawList* dl, int vtx_begin, int vtx_end, float y_top
 void SilverTextAt(ImDrawList* dl, const ImVec2& pos, const char* text, float scale = 1.0f, bool disabled = false) {
   ImFont* font = ImGui::GetFont();
   const float fsz = ImGui::GetFontSize() * scale;
-  const ImVec2 sz = font->CalcTextSizeA(fsz, FLT_MAX, 0.0f, text);
+  const ImVec2 base_sz = ImGui::CalcTextSize(text);
+  const ImVec2 sz(base_sz.x * scale, base_sz.y * scale);
   dl->AddText(font, fsz, ImVec2(pos.x, pos.y + 1.0f), IM_COL32(0, 0, 0, 215), text);
   const int v0 = dl->VtxBuffer.Size;
   dl->AddText(font, fsz, pos, kColSilverHi, text);
@@ -84,9 +85,8 @@ void SilverTextAt(ImDrawList* dl, const ImVec2& pos, const char* text, float sca
 }
 
 void SilverText(const char* text, float scale = 1.0f, bool disabled = false) {
-  ImFont* font = ImGui::GetFont();
-  const float fsz = ImGui::GetFontSize() * scale;
-  const ImVec2 sz = font->CalcTextSizeA(fsz, FLT_MAX, 0.0f, text);
+  const ImVec2 base_sz = ImGui::CalcTextSize(text);
+  const ImVec2 sz(base_sz.x * scale, base_sz.y * scale);
   const ImVec2 p = ImGui::GetCursorScreenPos();
   SilverTextAt(ImGui::GetWindowDrawList(), p, text, scale, disabled);
   ImGui::Dummy(sz);
