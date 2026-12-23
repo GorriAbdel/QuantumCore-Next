@@ -65,6 +65,7 @@ void ClampSettings(Settings& s) {
   s.saturation = std::clamp(s.saturation, -1.0f, 1.0f);
   s.warmth = std::clamp(s.warmth, -1.0f, 1.0f);
   s.compare_split = std::clamp(s.compare_split, 0.05f, 0.95f);
+  s.active_preset = std::clamp(s.active_preset, -1, 64);
 }
 
 std::filesystem::path PresetsPath() {
@@ -76,33 +77,11 @@ std::filesystem::path PresetsPath() {
   return std::filesystem::path(L"QuantumCoreNext-presets.ini");
 }
 
-Settings MakeBuiltinPreset(int index) {
-  Settings s;
-  switch (index) {
-    case 0:  // Default SDR
-      return s;
-    case 1:  // 3-Pass Balanced
-      s.pass[0] = {true, 1.00f, 1, 1, 0.65f, 1.00f, 1.00f};
-      s.pass[1] = {true, 0.90f, 1, 0, 0.25f, 1.00f, 0.85f};
-      s.pass[2] = {true, 0.80f, 1, 0, 0.15f, 1.00f, 0.70f};
-      s.intensity = 1.00f;
-      s.local_structure = 1.05f;
-      s.sharpness = 0.20f;
-      s.skin_colours = 0.25f;
-      return s;
-    case 2:  // High Contrast
-      s.pass[0] = {true, 1.00f, 1, 2, 0.85f, 1.00f, 1.00f};
-      s.pass[1] = {true, 0.90f, 1, 3, 0.50f, 1.15f, 0.90f};
-      s.pass[2] = {true, 0.85f, 1, 0, 0.20f, 1.05f, 0.75f};
-      s.intensity = 1.15f;
-      s.local_structure = 1.15f;
-      s.contrast = 0.12f;
-      s.sharpness = 0.25f;
-      s.keep_colours = 0.20f;
-      return s;
-    default:
-      return s;
-  }
+std::string TrimWhitespace(const std::string& raw) {
+  const auto first = raw.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos) return {};
+  const auto last = raw.find_last_not_of(" \t\r\n");
+  return raw.substr(first, last - first + 1);
 }
 
 void SerializeKv(std::ostream& out, const Settings& s) {
@@ -187,6 +166,17 @@ std::vector<UserPreset> LoadUserPresets() {
   return out;
 }
 
+bool WriteUserPresets(const std::vector<UserPreset>& users) {
+  std::ofstream out(PresetsPath(), std::ios::trunc);
+  if (!out) return false;
+  for (const auto& up : users) {
+    out << "[" << up.name << "]\n";
+    for (const auto& [k, v] : up.kvs) out << k << "=" << v << "\n";
+    out << "\n";
+  }
+  return static_cast<bool>(out);
+}
+
 }  // namespace
 
 void SetAddonModule(void* hmodule) {
@@ -263,7 +253,7 @@ void LoadSettings() {
   ReadFloat("Warmth", s.warmth, -1.0f, 1.0f);
   ReadBool("CompareEnabled", s.compare_enabled);
   ReadFloat("CompareSplit", s.compare_split, 0.05f, 0.95f);
-  ReadInt("ActivePreset", s.active_preset, 0, 64);
+  ReadInt("ActivePreset", s.active_preset, -1, 64);
   SetSettings(s);
 }
 
@@ -319,7 +309,7 @@ void SaveSettings() {
 }
 
 std::vector<std::string> ListPresets() {
-  std::vector<std::string> names = {"Default SDR", "3-Pass Balanced", "High Contrast"};
+  std::vector<std::string> names;
   for (const auto& up : LoadUserPresets()) {
     names.push_back(up.name);
   }
@@ -328,17 +318,13 @@ std::vector<std::string> ListPresets() {
 
 bool ApplyPreset(int index) {
   if (index < 0) return false;
+  const auto users = LoadUserPresets();
+  const size_t ui = static_cast<size_t>(index);
+  if (ui >= users.size()) return false;
+
   Settings cur = GetSettings();
-  Settings next;
-  if (index < 3) {
-    next = MakeBuiltinPreset(index);
-  } else {
-    const auto users = LoadUserPresets();
-    const size_t ui = static_cast<size_t>(index - 3);
-    if (ui >= users.size()) return false;
-    next = cur;
-    for (const auto& [k, v] : users[ui].kvs) ApplyKv(next, k, v);
-  }
+  Settings next = cur;
+  for (const auto& [k, v] : users[ui].kvs) ApplyKv(next, k, v);
   next.enabled = cur.enabled;
   next.auto_save = cur.auto_save;
   next.panel_open = cur.panel_open;
@@ -356,31 +342,69 @@ bool ApplyPreset(int index) {
 }
 
 bool SaveNamedPreset(const std::string& name) {
-  if (name.empty()) return false;
+  const std::string clean = TrimWhitespace(name);
+  if (clean.empty() || clean.find('[') != std::string::npos || clean.find(']') != std::string::npos) {
+    return false;
+  }
   const Settings cur = GetSettings();
   auto users = LoadUserPresets();
   std::ostringstream kv_stream;
   SerializeKv(kv_stream, cur);
   UserPreset fresh;
-  fresh.name = name;
+  fresh.name = clean;
   std::istringstream iss(kv_stream.str());
   std::string line;
   while (std::getline(iss, line)) {
     const auto eq = line.find('=');
     if (eq != std::string::npos) fresh.kvs.emplace_back(line.substr(0, eq), line.substr(eq + 1));
   }
-  bool replaced = false;
-  for (auto& up : users) {
-    if (up.name == name) { up = std::move(fresh); replaced = true; break; }
+  int saved_index = -1;
+  for (size_t i = 0; i < users.size(); ++i) {
+    if (users[i].name == clean) {
+      users[i] = std::move(fresh);
+      saved_index = static_cast<int>(i);
+      break;
+    }
   }
-  if (!replaced) users.push_back(std::move(fresh));
-  std::ofstream out(PresetsPath(), std::ios::trunc);
-  if (!out) return false;
-  for (const auto& up : users) {
-    out << "[" << up.name << "]\n";
-    for (const auto& [k, v] : up.kvs) out << k << "=" << v << "\n";
-    out << "\n";
+  if (saved_index < 0) {
+    saved_index = static_cast<int>(users.size());
+    users.push_back(std::move(fresh));
   }
+  if (!WriteUserPresets(users)) return false;
+  {
+    std::scoped_lock lock(g_mutex);
+    g_settings.active_preset = std::clamp(saved_index, -1, 64);
+  }
+  SaveSettings();
+  return true;
+}
+
+bool DeleteNamedPreset(const std::string& name) {
+  const std::string clean = TrimWhitespace(name);
+  if (clean.empty()) return false;
+  auto users = LoadUserPresets();
+  int erased_idx = -1;
+  for (size_t i = 0; i < users.size(); ++i) {
+    if (users[i].name == clean) {
+      erased_idx = static_cast<int>(i);
+      users.erase(users.begin() + static_cast<std::ptrdiff_t>(i));
+      break;
+    }
+  }
+  if (erased_idx < 0) return false;
+  if (!WriteUserPresets(users)) return false;
+  bool need_save = false;
+  {
+    std::scoped_lock lock(g_mutex);
+    if (g_settings.active_preset == erased_idx) {
+      g_settings.active_preset = -1;
+      need_save = true;
+    } else if (g_settings.active_preset > erased_idx) {
+      g_settings.active_preset -= 1;
+      need_save = true;
+    }
+  }
+  if (need_save) SaveSettings();
   return true;
 }
 

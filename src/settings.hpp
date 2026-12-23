@@ -10,7 +10,7 @@ struct PassConfig {
   bool enabled = true;
   float scale = 1.0f;       // 0.67..1.00 (Pass 1 always locked to 1.00)
   int network = 1;          // 1 = Network A (preset 1), 2 = Network B (preset 2)
-  int style = 1;            // 0 = Default, 1 = Natural, 2 = Cinematic, 3 = Prism
+  int style = 0;            // 0 = Default, 1 = Natural, 2 = Cinematic, 3 = Prism
   float local_tone = 0.00f; // 0..2 (per-pass)
   float light = 1.00f;      // 0..1.5 (Pass 2/3 lighting split)
   float detail = 1.00f;     // 0..1.0 (Pass 2/3 detail split)
@@ -23,9 +23,9 @@ struct Settings {
   bool panel_open = true;        // Standalone Phantom Carbon Noir floating panel visibility
 
   std::array<PassConfig, 3> pass = {{
-      {true, 1.00f, 1, 1, 0.50f, 1.00f, 1.00f},
-      {true, 0.90f, 1, 1, 0.00f, 1.00f, 1.00f},
-      {true, 0.85f, 1, 1, 0.00f, 1.00f, 1.00f},
+      {true, 1.00f, 1, 0, 0.00f, 1.00f, 1.00f},
+      {false, 1.00f, 1, 0, 0.00f, 1.00f, 1.00f},
+      {false, 1.00f, 1, 0, 0.00f, 1.00f, 1.00f},
   }};
 
   float intensity = 1.00f;        // 0..3 (0..1 native NR, >1 excess gain in ComposeFinish)
@@ -58,7 +58,7 @@ struct Settings {
   bool compare_enabled = false;
   float compare_split = 0.50f;    // 0.05..0.95
 
-  int active_preset = 0;          // 0..N-1 in ListPresets()
+  int active_preset = -1;         // -1 = none, 0..N-1 in ListPresets()
 };
 
 Settings GetSettings();
@@ -68,9 +68,10 @@ void SetAddonModule(void* hmodule);
 void LoadSettings();
 void SaveSettings();
 
-// Built-in + user presets stored in QuantumCoreNext-presets.ini beside the addon DLL.
+// User-saved presets stored in QuantumCoreNext-presets.ini beside the addon DLL.
 std::vector<std::string> ListPresets();
 bool ApplyPreset(int index);
 bool SaveNamedPreset(const std::string& name);
+bool DeleteNamedPreset(const std::string& name);
 
 }  // namespace qcn

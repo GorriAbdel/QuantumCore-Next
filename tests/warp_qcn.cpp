@@ -1,4 +1,4 @@
-// Execute all 7 compiled QuantumCore-Next v0.3.0 DXIL kernels on D3D12 WARP without NGX or a game.
+// Execute all 7 compiled QuantumCore-Next v0.4.0 DXIL kernels on D3D12 WARP without NGX or a game.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -178,7 +178,8 @@ struct WarpCtx {
                 ID3D12Resource* out0, ID3D12Resource* out1,
                 ID3D12Resource* in0, ID3D12Resource* in1 = nullptr,
                 ID3D12Resource* in2 = nullptr, ID3D12Resource* in3 = nullptr,
-                DXGI_FORMAT in3_null_fmt = DXGI_FORMAT_R16G16_FLOAT) {
+                DXGI_FORMAT in3_null_fmt = DXGI_FORMAT_R16G16_FLOAT,
+                uint32_t gx = 0, uint32_t gy = 0) {
     const uint32_t base = cursor;
     cursor += 6;
     auto cpu = [&](uint32_t i) {
@@ -212,7 +213,21 @@ struct WarpCtx {
     list->SetComputeRoot32BitConstants(0, 32, &cb, 0);
     list->SetComputeRootDescriptorTable(1, gpu(0));
     list->SetComputeRootDescriptorTable(2, gpu(2));
-    list->Dispatch((cb.dstW + 7u) / 8u, (cb.dstH + 7u) / 8u, 1u);
+    uint32_t dx = gx;
+    uint32_t dy = gy;
+    if (dx == 0 || dy == 0) {
+      if (pso == pso_resolve.Get()) {
+        dx = (cb.dstW + 15u) / 16u;
+        dy = (cb.dstH + 15u) / 16u;
+      } else if (pso == pso_compose.Get()) {
+        dx = (cb.sharp > 0.f) ? (cb.dstW + 13u) / 14u : (cb.dstW + 15u) / 16u;
+        dy = (cb.sharp > 0.f) ? (cb.dstH + 13u) / 14u : (cb.dstH + 15u) / 16u;
+      } else {
+        dx = (cb.dstW + 7u) / 8u;
+        dy = (cb.dstH + 7u) / 8u;
+      }
+    }
+    list->Dispatch(dx, dy, 1u);
   }
 };
 
@@ -391,6 +406,68 @@ static std::vector<float> ReadR32F(WarpCtx& ctx, ID3D12Resource* tex, uint32_t w
   OK(rb->Map(0, nullptr, reinterpret_cast<void**>(&ptr)));
   for (uint32_t y = 0; y < h; ++y) {
     std::memcpy(out.data() + size_t(y) * w, ptr + size_t(y) * pitch, size_t(w) * 4u);
+  }
+  rb->Unmap(0, nullptr);
+  return out;
+}
+
+static uint32_t PackR10A2(float r, float g, float b, float a = 1.f) {
+  auto q10 = [](float v) -> uint32_t {
+    return static_cast<uint32_t>(std::lround(std::clamp(v, 0.f, 1.f) * 1023.f));
+  };
+  auto q2 = [](float v) -> uint32_t {
+    return static_cast<uint32_t>(std::lround(std::clamp(v, 0.f, 1.f) * 3.f));
+  };
+  return q10(r) | (q10(g) << 10) | (q10(b) << 20) | (q2(a) << 30);
+}
+
+static ComPtr<ID3D12Resource> UploadR10A2(WarpCtx& ctx, uint32_t w, uint32_t h, const std::vector<uint32_t>& px,
+                                          D3D12_RESOURCE_STATES final_state) {
+  const uint32_t pitch = Align256(w * 4u);
+  auto up = ctx.Buf(size_t(pitch) * h, true);
+  uint8_t* ptr = nullptr;
+  OK(up->Map(0, nullptr, reinterpret_cast<void**>(&ptr)));
+  for (uint32_t y = 0; y < h; ++y) {
+    std::memcpy(ptr + size_t(y) * pitch, px.data() + size_t(y) * w, size_t(w) * 4u);
+  }
+  up->Unmap(0, nullptr);
+  auto tex = ctx.Tex2D(w, h, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_STATE_COPY_DEST);
+  D3D12_TEXTURE_COPY_LOCATION a = {}, b = {};
+  a.pResource = tex.Get(); a.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  b.pResource = up.Get(); b.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  b.PlacedFootprint.Footprint = {DXGI_FORMAT_R10G10B10A2_UNORM, w, h, 1, pitch};
+  ctx.Begin();
+  ctx.list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
+  ctx.Bar(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, final_state);
+  ctx.SubmitAndWait();
+  return tex;
+}
+
+static std::vector<float> ReadR10A2(WarpCtx& ctx, ID3D12Resource* tex, uint32_t w, uint32_t h, D3D12_RESOURCE_STATES st) {
+  const uint32_t pitch = Align256(w * 4u);
+  auto rb = ctx.Buf(size_t(pitch) * h, false);
+  ctx.Begin();
+  ctx.Bar(tex, st, D3D12_RESOURCE_STATE_COPY_SOURCE);
+  D3D12_TEXTURE_COPY_LOCATION a = {}, b = {};
+  a.pResource = tex; a.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+  b.pResource = rb.Get(); b.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
+  b.PlacedFootprint.Footprint = {DXGI_FORMAT_R10G10B10A2_UNORM, w, h, 1, pitch};
+  ctx.list->CopyTextureRegion(&b, 0, 0, 0, &a, nullptr);
+  ctx.Bar(tex, D3D12_RESOURCE_STATE_COPY_SOURCE, st);
+  ctx.SubmitAndWait();
+  std::vector<float> out(size_t(w) * h * 4u);
+  uint8_t* ptr = nullptr;
+  OK(rb->Map(0, nullptr, reinterpret_cast<void**>(&ptr)));
+  for (uint32_t y = 0; y < h; ++y) {
+    const auto* row = reinterpret_cast<const uint32_t*>(ptr + size_t(y) * pitch);
+    for (uint32_t x = 0; x < w; ++x) {
+      const uint32_t v = row[x];
+      const size_t i = (size_t(y) * w + x) * 4u;
+      out[i + 0] = float(v & 0x3FFu) / 1023.f;
+      out[i + 1] = float((v >> 10) & 0x3FFu) / 1023.f;
+      out[i + 2] = float((v >> 20) & 0x3FFu) / 1023.f;
+      out[i + 3] = float((v >> 30) & 0x3u) / 3.f;
+    }
   }
   rb->Unmap(0, nullptr);
   return out;
@@ -709,7 +786,229 @@ int main() try {
     std::printf("PASS Test7 Zero NaN/Inf on extreme inputs (SkinPost+Prism+Guards+CAS+Grade+Compare)\n");
   }
 
-  std::printf("ALL QCN v0.3.0 D3D12 WARP TESTS PASSED\n");
+  // Test 8: Prism vs Default measurable delta (>0.05 world, skin protected, <=1.0 gamut) on RGBA8, R10A2 (SDR), & FP16 (linear).
+  {
+    auto max_diff3 = [](float ar, float ag, float ab, float br, float bg, float bb) {
+      return std::max({std::fabs(ar - br), std::fabs(ag - bg), std::fabs(ab - bb)});
+    };
+
+    // 8a: RGBA8_UNORM (encoding = 1, SDR)
+    {
+      std::vector<uint8_t> img(size_t(W) * H * 4u, 255);
+      for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+          size_t i = (size_t(y) * W + x) * 4u;
+          if (x < 32) { img[i + 0] = 71;  img[i + 1] = 122; img[i + 2] = 82; }   // world midtone (~0.28, 0.48, 0.32)
+          else        { img[i + 0] = 184; img[i + 1] = 128; img[i + 2] = 97; }   // warm skin (~0.72, 0.50, 0.38)
+        }
+      }
+      auto t_in = UploadRGBA8(ctx, W, H, img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      auto t_enc = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto t_def = ctx.Tex2D(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto t_pri = ctx.Tex2D(W, H, DXGI_FORMAT_R8G8B8A8_UNORM, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      Constants cb_def = BaseCB(W, H);
+      cb_def.encoding = 1u; cb_def.flags = 1u;
+      Constants cb_pri = cb_def;
+      cb_pri.flags = 1u | 16u; cb_pri.extra1 = 0.75f;  // local_tone = 0.0 minimum Prism strength
+      ctx.Begin();
+      ctx.Dispatch(ctx.pso_encode.Get(), cb_def, t_enc.Get(), nullptr, t_in.Get());
+      ctx.Bar(t_enc.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.Dispatch(ctx.pso_compose.Get(), cb_def, t_def.Get(), nullptr, t_enc.Get(), t_enc.Get());
+      ctx.Dispatch(ctx.pso_compose.Get(), cb_pri, t_pri.Get(), nullptr, t_enc.Get(), t_enc.Get());
+      ctx.SubmitAndWait();
+      auto o_def = ReadRGBA8(ctx, t_def.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto o_pri = ReadRGBA8(ctx, t_pri.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      const size_t wi = (size_t(32) * W + 16) * 4u;
+      const size_t si = (size_t(32) * W + 48) * 4u;
+      const float dw = max_diff3(o_pri[wi + 0] / 255.f, o_pri[wi + 1] / 255.f, o_pri[wi + 2] / 255.f,
+                                 o_def[wi + 0] / 255.f, o_def[wi + 1] / 255.f, o_def[wi + 2] / 255.f);
+      const float ds = max_diff3(o_pri[si + 0] / 255.f, o_pri[si + 1] / 255.f, o_pri[si + 2] / 255.f,
+                                 o_def[si + 0] / 255.f, o_def[si + 1] / 255.f, o_def[si + 2] / 255.f);
+      if (dw <= 0.05f || !(ds < dw)) {
+        std::printf("FAIL Test8a RGBA8 Prism dw=%.4f ds=%.4f\n", dw, ds);
+        return 1;
+      }
+      std::printf("PASS Test8a Prism RGBA8_UNORM (dw=%.4f > 0.05, skin ds=%.4f)\n", dw, ds);
+    }
+
+    // 8b: R10G10B10A2_UNORM (now SDR encoding = 1!)
+    {
+      std::vector<uint32_t> img(size_t(W) * H, 0u);
+      for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+          img[size_t(y) * W + x] = (x < 32) ? PackR10A2(0.28f, 0.48f, 0.32f)
+                                            : PackR10A2(0.72f, 0.50f, 0.38f);
+        }
+      }
+      auto t_in = UploadR10A2(ctx, W, H, img, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      auto t_enc = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto t_def = ctx.Tex2D(W, H, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto t_pri = ctx.Tex2D(W, H, DXGI_FORMAT_R10G10B10A2_UNORM, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      Constants cb_def = BaseCB(W, H);
+      cb_def.encoding = 1u; cb_def.flags = 1u;
+      Constants cb_pri = cb_def;
+      cb_pri.flags = 1u | 16u; cb_pri.extra1 = 0.75f;
+      ctx.Begin();
+      ctx.Dispatch(ctx.pso_encode.Get(), cb_def, t_enc.Get(), nullptr, t_in.Get());
+      ctx.Bar(t_enc.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      ctx.Dispatch(ctx.pso_compose.Get(), cb_def, t_def.Get(), nullptr, t_enc.Get(), t_enc.Get());
+      ctx.Dispatch(ctx.pso_compose.Get(), cb_pri, t_pri.Get(), nullptr, t_enc.Get(), t_enc.Get());
+      ctx.SubmitAndWait();
+      auto o_def = ReadR10A2(ctx, t_def.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto o_pri = ReadR10A2(ctx, t_pri.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      const size_t wi = (size_t(32) * W + 16) * 4u;
+      const size_t si = (size_t(32) * W + 48) * 4u;
+      const float dw = max_diff3(o_pri[wi + 0], o_pri[wi + 1], o_pri[wi + 2], o_def[wi + 0], o_def[wi + 1], o_def[wi + 2]);
+      const float ds = max_diff3(o_pri[si + 0], o_pri[si + 1], o_pri[si + 2], o_def[si + 0], o_def[si + 1], o_def[si + 2]);
+      if (dw <= 0.05f || !(ds < dw)) {
+        std::printf("FAIL Test8b R10A2 Prism dw=%.4f ds=%.4f\n", dw, ds);
+        return 1;
+      }
+      std::printf("PASS Test8b Prism R10G10B10A2_UNORM SDR (dw=%.4f > 0.05, skin ds=%.4f)\n", dw, ds);
+    }
+
+    // 8c: R16G16B16A16_FLOAT (linear encoding = 0)
+    {
+      std::vector<float> img(size_t(W) * H * 4u, 1.f);
+      for (uint32_t y = 0; y < H; ++y) {
+        for (uint32_t x = 0; x < W; ++x) {
+          size_t i = (size_t(y) * W + x) * 4u;
+          if (x < 32) { img[i + 0] = 0.14f; img[i + 1] = 0.28f; img[i + 2] = 0.48f; }
+          else        { img[i + 0] = 0.48f; img[i + 1] = 0.22f; img[i + 2] = 0.12f; }
+        }
+      }
+      auto t_in = UploadFP16(ctx, W, H, img);
+      auto t_def = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto t_pri = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      Constants cb_def = BaseCB(W, H);
+      cb_def.encoding = 0u; cb_def.flags = 0u;
+      Constants cb_pri = cb_def;
+      cb_pri.flags = 16u; cb_pri.extra1 = 0.75f;
+      ctx.Begin();
+      ctx.Dispatch(ctx.pso_compose.Get(), cb_def, t_def.Get(), nullptr, t_in.Get(), t_in.Get());
+      ctx.Dispatch(ctx.pso_compose.Get(), cb_pri, t_pri.Get(), nullptr, t_in.Get(), t_in.Get());
+      ctx.SubmitAndWait();
+      auto o_def = ReadFP16(ctx, t_def.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      auto o_pri = ReadFP16(ctx, t_pri.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      const size_t wi = (size_t(32) * W + 16) * 4u;
+      const size_t si = (size_t(32) * W + 48) * 4u;
+      const float dw = max_diff3(o_pri[wi + 0], o_pri[wi + 1], o_pri[wi + 2], o_def[wi + 0], o_def[wi + 1], o_def[wi + 2]);
+      const float ds = max_diff3(o_pri[si + 0], o_pri[si + 1], o_pri[si + 2], o_def[si + 0], o_def[si + 1], o_def[si + 2]);
+      const float mx = std::max({o_pri[wi + 0], o_pri[wi + 1], o_pri[wi + 2], o_pri[si + 0], o_pri[si + 1], o_pri[si + 2]});
+      if (dw <= 0.05f || !(ds < dw) || mx > 1.001f) {
+        std::printf("FAIL Test8c FP16 Prism dw=%.4f ds=%.4f mx=%.4f\n", dw, ds, mx);
+        return 1;
+      }
+      std::printf("PASS Test8c Prism R16G16B16A16_FLOAT linear (dw=%.4f > 0.05, skin ds=%.4f, mx=%.4f)\n", dw, ds, mx);
+    }
+  }
+
+  // Test 9: ComposeFinish 14x14 LDS CAS matches scalar reference (max_err < 1e-3, zero NaN/Inf).
+  {
+    std::vector<float> img(size_t(W) * H * 4u, 1.f);
+    for (uint32_t y = 0; y < H; ++y) {
+      for (uint32_t x = 0; x < W; ++x) {
+        size_t i = (size_t(y) * W + x) * 4u;
+        img[i + 0] = XMConvertHalfToFloat(XMConvertFloatToHalf(0.10f + 0.80f * float((x * 7u + y * 13u) % 17u) / 16.f));
+        img[i + 1] = XMConvertHalfToFloat(XMConvertFloatToHalf(0.15f + 0.70f * float((x * 3u + y * 11u) % 13u) / 12.f));
+        img[i + 2] = XMConvertHalfToFloat(XMConvertFloatToHalf(0.20f + 0.60f * float((x * 5u + y * 9u) % 11u) / 10.f));
+      }
+    }
+    auto t_in = UploadFP16(ctx, W, H, img);
+    auto t_out = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    Constants cb = BaseCB(W, H);
+    cb.encoding = 0u; cb.flags = 1u; cb.sharp = 0.75f;
+    ctx.Begin();
+    ctx.Dispatch(ctx.pso_compose.Get(), cb, t_out.Get(), nullptr, t_in.Get(), t_in.Get(), nullptr, nullptr,
+                 DXGI_FORMAT_R16G16_FLOAT, (W + 13u) / 14u, (H + 13u) / 14u);
+    ctx.SubmitAndWait();
+    auto out = ReadFP16(ctx, t_out.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    float max_err = 0.f;
+    const float kScale = -0.2f * cb.sharp;
+    auto tap = [&](int x, int y, int c) -> float {
+      const uint32_t cx = static_cast<uint32_t>(std::clamp(x, 0, int(W) - 1));
+      const uint32_t cy = static_cast<uint32_t>(std::clamp(y, 0, int(H) - 1));
+      return img[(size_t(cy) * W + cx) * 4u + static_cast<size_t>(c)];
+    };
+    for (uint32_t y = 0; y < H; ++y) {
+      for (uint32_t x = 0; x < W; ++x) {
+        for (int c = 0; c < 3; ++c) {
+          const float v = out[(size_t(y) * W + x) * 4u + static_cast<size_t>(c)];
+          if (!std::isfinite(v)) { std::printf("FAIL Test9 non-finite CAS output\n"); return 1; }
+          const float vc = tap(int(x), int(y), c);
+          const float vn = tap(int(x), int(y) - 1, c);
+          const float vs = tap(int(x), int(y) + 1, c);
+          const float vw = tap(int(x) - 1, int(y), c);
+          const float ve = tap(int(x) + 1, int(y), c);
+          const float mn = std::min({vc, vn, vs, vw, ve});
+          const float mx = std::max({vc, vn, vs, vw, ve});
+          const float amp = std::sqrt(std::clamp(std::min(mn, 1.f - mx) / std::max(mx, 1e-4f), 0.f, 1.f));
+          const float k = amp * kScale;
+          const float ref = std::clamp((vc + (vn + vs + vw + ve) * k) / (1.f + 4.f * k), 0.f, 1.f);
+          max_err = std::max(max_err, std::fabs(v - ref));
+        }
+      }
+    }
+    if (max_err >= 1e-3f) {
+      std::printf("FAIL Test9 14x14 LDS CAS max_err=%f\n", max_err);
+      return 1;
+    }
+    std::printf("PASS Test9 ComposeFinish 14x14 LDS CAS scalar parity (max_err=%.6f)\n", max_err);
+  }
+
+  // Test 10: HostResolve [numthreads(16,16,1)] clean at 0.90x, 0.85x, 0.67x scales.
+  {
+    constexpr float kScales[3] = {0.90f, 0.85f, 0.67f};
+    std::vector<float> p_full(size_t(W) * H * 4u, 1.f);
+    for (uint32_t y = 0; y < H; ++y) {
+      for (uint32_t x = 0; x < W; ++x) {
+        size_t i = (size_t(y) * W + x) * 4u;
+        const float v = x < W / 2 ? 0.12f : 0.85f;
+        p_full[i + 0] = p_full[i + 1] = p_full[i + 2] = v;
+      }
+    }
+    auto t_pf = UploadFP16(ctx, W, H, p_full);
+    for (float sc : kScales) {
+      const uint32_t lw = std::max(16u, (static_cast<uint32_t>(std::lround(float(W) * sc)) + 1u) & ~1u);
+      const uint32_t lh = std::max(16u, (static_cast<uint32_t>(std::lround(float(H) * sc)) + 1u) & ~1u);
+      std::vector<float> p_low(size_t(lw) * lh * 4u, 1.f);
+      std::vector<float> n_low(size_t(lw) * lh * 4u, 1.f);
+      for (uint32_t y = 0; y < lh; ++y) {
+        for (uint32_t x = 0; x < lw; ++x) {
+          size_t i = (size_t(y) * lw + x) * 4u;
+          const float v = x < lw / 2 ? 0.12f : 0.85f;
+          const float r = x < lw / 2 ? 0.04f : 0.15f;
+          p_low[i + 0] = p_low[i + 1] = p_low[i + 2] = v;
+          n_low[i + 0] = n_low[i + 1] = n_low[i + 2] = v + r;
+        }
+      }
+      auto t_pl = UploadFP16(ctx, lw, lh, p_low);
+      auto t_nl = UploadFP16(ctx, lw, lh, n_low);
+      auto t_hr = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      const float t_sc = std::clamp((sc - 0.5f) / 0.5f, 0.f, 1.f);
+      const float sig = 0.020f - 0.008f * (t_sc * t_sc * t_sc);
+      Constants cb_hr = BaseCB(W, H);
+      cb_hr.srcW = lw; cb_hr.srcH = lh;
+      cb_hr.negInvSigRgb2 = -0.5f * (1.f / 3.f) * kLog2E / (sig * sig);
+      ctx.Begin();
+      ctx.Dispatch(ctx.pso_resolve.Get(), cb_hr, t_hr.Get(), nullptr, t_pf.Get(), t_pl.Get(), t_nl.Get(),
+                   nullptr, DXGI_FORMAT_R16G16_FLOAT, (W + 15u) / 16u, (H + 15u) / 16u);
+      ctx.SubmitAndWait();
+      auto out = ReadFP16(ctx, t_hr.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      for (float v : out) {
+        if (!std::isfinite(v)) { std::printf("FAIL Test10 non-finite HostResolve at %.2fx\n", sc); return 1; }
+      }
+      const float lv = out[(size_t(H / 2) * W + (W / 2 - 2)) * 4u];
+      const float rv = out[(size_t(H / 2) * W + (W / 2 + 2)) * 4u];
+      if (std::fabs(lv - 0.16f) >= 0.02f || std::fabs(rv - 1.00f) >= 0.02f) {
+        std::printf("FAIL Test10 HostResolve %.2fx (%ux%u) lv=%.4f rv=%.4f\n", sc, lw, lh, lv, rv);
+        return 1;
+      }
+      std::printf("PASS Test10 HostResolve %.2fx (%ux%u, lv=%.4f rv=%.4f)\n", sc, lw, lh, lv, rv);
+    }
+  }
+
+  std::printf("ALL QCN v0.4.0 D3D12 WARP TESTS PASSED\n");
   return 0;
 } catch (...) {
   return 1;

@@ -1,7 +1,7 @@
 #pragma once
 
 #define QCN_VERSION_MAJOR 0
-#define QCN_VERSION_MINOR 3
+#define QCN_VERSION_MINOR 4
 #define QCN_VERSION_PATCH 0
 
 #ifndef QCN_BUILD_NUMBER

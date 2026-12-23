@@ -163,7 +163,8 @@ void Dispatch(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso,
               const Constants& cb, ID3D12Resource* out0, ID3D12Resource* out1,
               ID3D12Resource* in0, ID3D12Resource* in1 = nullptr,
               ID3D12Resource* in2 = nullptr, ID3D12Resource* in3 = nullptr,
-              DXGI_FORMAT in3_null_fmt = DXGI_FORMAT_R16G16_FLOAT) {
+              DXGI_FORMAT in3_null_fmt = DXGI_FORMAT_R16G16_FLOAT,
+              uint32_t gx = 0, uint32_t gy = 0) {
   ID3D12Device* dev = g_state.device;
   const uint32_t base = g_state.desc.AllocateBlock(6);
   CreateUav(dev, g_state.desc.Cpu(base + 0), out0);
@@ -176,7 +177,9 @@ void Dispatch(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso,
   list->SetComputeRoot32BitConstants(0, 32, &cb, 0);
   list->SetComputeRootDescriptorTable(1, g_state.desc.Gpu(base + 0));
   list->SetComputeRootDescriptorTable(2, g_state.desc.Gpu(base + 2));
-  list->Dispatch((cb.dstW + 7u) / 8u, (cb.dstH + 7u) / 8u, 1u);
+  const uint32_t dispX = gx ? gx : (cb.dstW + 7u) / 8u;
+  const uint32_t dispY = gy ? gy : (cb.dstH + 7u) / 8u;
+  list->Dispatch(dispX, dispY, 1u);
 }
 
 bool EnsureFullResources(ID3D12Device* dev, uint32_t w, uint32_t h) {
@@ -305,36 +308,59 @@ bool EnsureLowResources(ID3D12Device* dev, uint32_t idx, uint32_t w, uint32_t h)
   return g_state.low_in[idx] && g_state.low_out[idx];
 }
 
-bool EnsureFeature(ID3D12GraphicsCommandList* list, int pass, uint32_t w, uint32_t h, int network) {
+static_assert(static_cast<uint32_t>(NVSDK_NGX_Result_Success) == 1u);
+static_assert(static_cast<uint32_t>(NVSDK_NGX_Result_FAIL_InvalidParameter) == 0xBAD00005u);
+
+NVSDK_NGX_Result NVSDK_CONV ComputeScalingRatioCallback(NVSDK_NGX_Parameter* params) {
+  if (params == nullptr) return NVSDK_NGX_Result_FAIL_InvalidParameter;
+  params->Set(ngx::keys::SCALING_RATIO, 1.0f);
+  return NVSDK_NGX_Result_Success;
+}
+
+bool EnsureFeature(ID3D12GraphicsCommandList* list, int pass, uint32_t w, uint32_t h, float scale, int network) {
   FeatureSlot& f = g_state.feat[pass];
   if (f.handle && f.w == w && f.h == h && f.network == network) return true;
   RetireFeature(f);
   f.params = ngx::AllocateParameters();
   if (!f.params) return false;
+  const unsigned int preset = static_cast<unsigned int>(std::clamp(network, 1, 2));
+  // Match RenoDX / work-qc-r8 create-time parameters (all 20 keys, exact Set overloads and order).
+  f.params->Set(ngx::keys::CREATION_NODE_MASK, 1u);
+  f.params->Set(ngx::keys::VISIBILITY_NODE_MASK, 1u);
   f.params->Set(ngx::keys::NGX_WIDTH, w);
   f.params->Set(ngx::keys::NGX_HEIGHT, h);
   f.params->Set(ngx::keys::NGX_OUT_WIDTH, w);
   f.params->Set(ngx::keys::NGX_OUT_HEIGHT, h);
   f.params->Set(ngx::keys::WIDTH, w);
   f.params->Set(ngx::keys::HEIGHT, h);
-  f.params->Set(ngx::keys::PRESET, static_cast<unsigned int>(std::clamp(network, 1, 2)));
-  f.params->Set(ngx::keys::PERF_QUALITY, 2);
-  f.params->Set(ngx::keys::CREATION_NODE_MASK, 1u);
-  f.params->Set(ngx::keys::VISIBILITY_NODE_MASK, 1u);
+  f.params->Set(ngx::keys::INPUT_WIDTH, w);
+  f.params->Set(ngx::keys::INPUT_HEIGHT, h);
+  f.params->Set(ngx::keys::OUTPUT_WIDTH, w);
+  f.params->Set(ngx::keys::OUTPUT_HEIGHT, h);
+  f.params->Set(ngx::keys::OUTPUT_DOT_WIDTH, w);
+  f.params->Set(ngx::keys::OUTPUT_DOT_HEIGHT, h);
+  f.params->Set(ngx::keys::PRESET, preset);
+  f.params->Set(ngx::keys::PERF_QUALITY, 0);
+  f.params->Set(ngx::keys::SCALING_RATIO_CALLBACK, reinterpret_cast<void*>(&ComputeScalingRatioCallback));
+  f.params->Set(ngx::keys::SCALING_RATIO, 1.f);
+  f.params->Set(ngx::keys::SCALE, 1.f);
+  f.params->Set(ngx::keys::UPSCALING, 0);
   const NVSDK_NGX_Result r = ngx::CreateNrFeature(list, f.params, &f.handle);
   if (NVSDK_NGX_FAILED(r) || !f.handle) {
-    log::Errorf("NR feature create failed pass={} ({}x{}, preset={}, res={:#x})", pass + 1, w, h, network, static_cast<uint32_t>(r));
+    log::Errorf("NR feature create failed pass={} ({}x{}, scale={:.2f}, preset={}, res={:#x})",
+                pass + 1, w, h, scale, preset, static_cast<uint32_t>(r));
     ReleaseFeature(f);
     return false;
   }
   f.w = w; f.h = h; f.network = network;
-  log::Infof("NR feature ready pass={} ({}x{}, preset={})", pass + 1, w, h, network);
+  log::Infof("NR feature ready pass={} ({}x{}, scale={:.2f}, preset={}, res={:#x})",
+             pass + 1, w, h, scale, preset, static_cast<uint32_t>(r));
   return true;
 }
 
 bool RunNrPass(ID3D12GraphicsCommandList* list, int pass, ID3D12Resource* in_res, ID3D12Resource* out_res,
-               uint32_t w, uint32_t h, const PassConfig& cfg, const Settings& s, const GuideInput& guides, bool reset) {
-  if (!EnsureFeature(list, pass, w, h, cfg.network)) return false;
+               uint32_t w, uint32_t h, float scale, const PassConfig& cfg, const Settings& s, const GuideInput& guides, bool reset) {
+  if (!EnsureFeature(list, pass, w, h, scale, cfg.network)) return false;
   FeatureSlot& f = g_state.feat[pass];
   f.params->Set(ngx::keys::COLOR, in_res);
   f.params->Set(ngx::keys::COLOR_X, 0u); f.params->Set(ngx::keys::COLOR_Y, 0u);
@@ -365,7 +391,6 @@ bool RunNrPass(ID3D12GraphicsCommandList* list, int pass, ID3D12Resource* in_res
   f.params->Set(ngx::keys::RESET, reset ? 1 : 0);
   f.params->Set(ngx::keys::ENABLED, 1);
   f.params->Set(ngx::keys::USE_AUTO_MASK, 1);
-  f.params->Set(ngx::keys::UI_CORRECTION, 1);
   f.params->Set(ngx::keys::NGX_JITTER_X, guides.jitter_x);
   f.params->Set(ngx::keys::NGX_JITTER_Y, guides.jitter_y);
   f.params->Set(ngx::keys::JITTER_X, guides.jitter_x);
@@ -432,12 +457,12 @@ bool Init(ID3D12Device* device) {
       MakePso(device, QCN_COPYGUIDE, sizeof(QCN_COPYGUIDE), g_state.pso_copy_guide) &&
       g_state.desc.Init(device, 2048);
   if (!ok) {
-    log::Error("failed to initialize QuantumCore-Next v0.3.0 PSOs or descriptor ring");
+    log::Error("failed to initialize QuantumCore-Next v0.4.0 PSOs or descriptor ring");
     return false;
   }
   g_state.device = device;
   g_state.logged_guides = false;
-  log::Infof("QuantumCore-Next v0.3.0 GPU graph ready (7 kernels, direct SDR, TypedUAVLoad RGBA8={} BGRA8={} R10A2={} FP16={})",
+  log::Infof("QuantumCore-Next v0.4.0 GPU graph ready (7 kernels, direct SDR, TypedUAVLoad RGBA8={} BGRA8={} R10A2={} FP16={})",
              g_state.typed_uav_rgba8 ? 1 : 0, g_state.typed_uav_bgra8 ? 1 : 0,
              g_state.typed_uav_r10g10b10a2 ? 1 : 0, g_state.typed_uav_rgba16f ? 1 : 0);
   return true;
@@ -527,7 +552,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       max_prism_tone = std::max(max_prism_tone, std::clamp(s.pass[p].local_tone, 0.f, 1.f));
     }
   }
-  const float prism_strength = any_prism ? std::max(0.35f, max_prism_tone) : 0.f;
+  const float prism_strength = any_prism ? std::clamp(0.75f + 0.25f * max_prism_tone, 0.75f, 1.0f) : 0.f;
 
   Constants base = {};
   base.srcW = w; base.srcH = h;
@@ -567,7 +592,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   dx12::UavBarrier(list, g_state.full[0].Get());
 
   // 2. Pass 1 (always locked to full native resolution).
-  if (!RunNrPass(list, 0, g_state.full[0].Get(), g_state.full[1].Get(), w, h, s.pass[0], s, guides, guides.reset)) return false;
+  if (!RunNrPass(list, 0, g_state.full[0].Get(), g_state.full[1].Get(), w, h, 1.0f, s.pass[0], s, guides, guides.reset)) return false;
   ID3D12Resource* cur = g_state.full[1].Get();
   ID3D12Resource* spare = g_state.full[2].Get();
   g_state.status.pass_w[0] = w;
@@ -591,7 +616,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
     list->SetDescriptorHeaps(1, heaps);
     list->SetComputeRootSignature(g_state.root.Get());
     if (pw == w && ph == h) {
-      if (!RunNrPass(list, p, cur, spare, w, h, s.pass[p], s, guides, guides.reset)) return false;
+      if (!RunNrPass(list, p, cur, spare, w, h, sc, s.pass[p], s, guides, guides.reset)) return false;
       if (need_split) {
         list->SetDescriptorHeaps(1, heaps);
         list->SetComputeRootSignature(g_state.root.Get());
@@ -612,7 +637,8 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
           ID3D12Resource* tmp_out = g_state.low_out[p - 1].Get();
           Dispatch(list, g_state.pso_resolve.Get(), hr, tmp_out, nullptr,
                    cur, cur, spare, fast_uniform ? nullptr : g_state.rim_v.Get(),
-                   DXGI_FORMAT_R16G16B16A16_FLOAT);
+                   DXGI_FORMAT_R16G16B16A16_FLOAT,
+                   (hr.dstW + 15u) / 16u, (hr.dstH + 15u) / 16u);
           dx12::Transition(list, tmp_out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
           dx12::Transition(list, spare, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
           list->CopyResource(spare, tmp_out);
@@ -636,7 +662,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       Dispatch(list, g_state.pso_shrink.Get(), sh, g_state.low_in[idx].Get(), nullptr, cur);
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       dx12::UavBarrier(list, g_state.low_in[idx].Get());
-      if (!RunNrPass(list, p, g_state.low_in[idx].Get(), g_state.low_out[idx].Get(), pw, ph, s.pass[p], s, guides, guides.reset)) return false;
+      if (!RunNrPass(list, p, g_state.low_in[idx].Get(), g_state.low_out[idx].Get(), pw, ph, sc, s.pass[p], s, guides, guides.reset)) return false;
       list->SetDescriptorHeaps(1, heaps);
       list->SetComputeRootSignature(g_state.root.Get());
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -655,7 +681,8 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       hr.negInvSigRgb2 = -0.5f * (1.f / 3.f) * kLog2E / (sigma_rgb * sigma_rgb);
       Dispatch(list, g_state.pso_resolve.Get(), hr, spare, nullptr,
                cur, g_state.low_in[idx].Get(), g_state.low_out[idx].Get(),
-               need_split ? g_state.rim_v.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+               need_split ? g_state.rim_v.Get() : nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT,
+               (hr.dstW + 15u) / 16u, (hr.dstH + 15u) / 16u);
       if (need_split) {
         dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       }
@@ -742,7 +769,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   }
 
   // 6. ComposeFinish (4px/10px moving rim guard + 5-tap EdgeGuard + low-light denoise +
-  //    Near-Black/Highlight Guards + single PrismFinish + 10x10 LDS CAS + Grade + Compare + Smooth Dual-UAV HUD).
+  //    Near-Black/Highlight Guards + single PrismFinish + 16x16 LDS CAS + Grade + Compare + Smooth Dual-UAV HUD).
   if (dual_hud && hud_back_uav == hud_back_srv) {
     dx12::Transition(list, hud_back_uav, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   }
@@ -761,10 +788,13 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
     cf.mvScaleX = guides.mv_scale_x * rx;
     cf.mvScaleY = guides.mv_scale_y * ry;
   }
+  const uint32_t cgx = (cf.sharp > 0.f) ? (w + 13u) / 14u : (w + 15u) / 16u;
+  const uint32_t cgy = (cf.sharp > 0.f) ? (h + 13u) / 14u : (h + 15u) / 16u;
   Dispatch(list, g_state.pso_compose.Get(), cf,
            output_uav, dual_hud ? hud_back_uav : nullptr,
            g_state.full[0].Get(), cur, need_rim_v ? g_state.rim_v.Get() : nullptr,
-           run_rim ? guides.motion : nullptr, DXGI_FORMAT_R16G16_FLOAT);
+           run_rim ? guides.motion : nullptr, DXGI_FORMAT_R16G16_FLOAT,
+           cgx, cgy);
 
   if (dual_hud && hud_back_uav == hud_back_srv) {
     dx12::Transition(list, hud_back_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);

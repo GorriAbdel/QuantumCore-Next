@@ -1,10 +1,10 @@
-// QuantumCore-Next v0.3.0 core compute kernels (SM 6.0, DXC -WX -O3).
+// QuantumCore-Next v0.4.0 core compute kernels (SM 6.0, DXC -WX -O3).
 // Direct SDR (zero COMPRESS), OptiScaler HostResolve w/ Lighting/Detail split,
 // quarter-res RimBlur, optional SkinPost (mask, curved-surface depth check,
 // Skin Light/Detail, R11 linear Skin Colours, golden-angle Skin Scatter, calibration tile),
 // fused ComposeFinish (4px/10px moving-border rim guard, Live Flow 5-tap EdgeGuard,
 // low-light shadow denoise, Keep Colours, Near-Black/Highlight Guards, single PrismFinish,
-// 10x10 LDS CAS, Grade, Compare Split, smooth proportional Dual-UAV HUD preserve).
+// 16x16 LDS CAS, Grade, Compare Split, smooth proportional Dual-UAV HUD preserve).
 
 #define QCN_ROOT \
   "RootConstants(num32BitConstants=32, b0), " \
@@ -143,10 +143,10 @@ float3 PrismFinish(float3 rel, float t) {
   const float mn0 = min(rel.r, min(rel.g, rel.b));
   const float d0 = mx0 - mn0;
   const float skin = WarmSkinWeight(rel, mx0, d0);
-  const float shadow_bell = smoothstep(0.003f, 0.025f, y) * (1.f - smoothstep(0.08f, 0.28f, y));
-  const float mid_bell = smoothstep(0.015f, 0.12f, y) * (1.f - smoothstep(0.42f, 0.82f, y));
+  const float shadow_bell = smoothstep(0.003f, 0.03f, y) * (1.f - smoothstep(0.10f, 0.30f, y));
+  const float mid_bell = smoothstep(0.015f, 0.12f, y) * (1.f - smoothstep(0.45f, 0.85f, y));
   const float face_tame = 1.f - 0.35f * skin * smoothstep(0.14f, 0.40f, y);
-  const float lift_amt = t * (0.24f * mid_bell + 0.14f * shadow_bell) * face_tame;
+  const float lift_amt = t * (0.34f * mid_bell + 0.22f * shadow_bell) * face_tame;
   const float lift = min(1.f + lift_amt, mx0 > 1e-5f ? max(1.f / mx0, 1.f) : 1.f);
   const float3 v = rel * lift;
   const float yv = y * lift;
@@ -154,7 +154,7 @@ float3 PrismFinish(float3 rel, float t) {
   const float mn = mn0 * lift;
   const float d = d0 * lift;
   const float sat_v = d / max(mx, 1e-3f);
-  const float kv = t * 0.32f * (1.f - 0.75f * sat_v) * saturate(sat_v * 12.f) * (1.f - 0.82f * skin)
+  const float kv = t * 0.48f * (1.f - 0.70f * sat_v) * saturate(sat_v * 10.f) * (1.f - 0.80f * skin)
                  * (1.f - smoothstep(0.58f, 0.92f, yv));
   float g = min(1.f + kv, yv / max(yv - mn, 1e-5f));
   if (mx > yv) g = min(g, max(1.f - yv, 0.f) / (mx - yv));
@@ -226,7 +226,7 @@ void Shrink(uint3 id : SV_DispatchThreadID) {
 // 3. HostResolve: OptiScaler 3x3 joint-bilateral residual upsample (exp2) + optional Lighting/Detail split.
 //    flags: 1u=SDR clamp, 256u=Lighting/Detail split active, 512u=no-blur fast uniform scale (passLight==passDetail).
 //    t0 = cur (full), t1 = low_in, t2 = low_out, t3 = quarter-res RimV smooth delta (when 256u && !512u), u0 = spare.
-[RootSignature(QCN_ROOT)] [numthreads(8, 8, 1)]
+[RootSignature(QCN_ROOT)] [numthreads(16, 16, 1)]
 void HostResolve(uint3 id : SV_DispatchThreadID) {
   if (id.x >= dstW || id.y >= dstH) return;
   const float3 proxyFull = Sanitize3(gIn0[id.xy].rgb);
@@ -247,8 +247,8 @@ void HostResolve(uint3 id : SV_DispatchThreadID) {
     [unroll] for (int dy = -1; dy <= 1; ++dy) {
       [unroll] for (int dx = -1; dx <= 1; ++dx) {
         const int2 q = clamp(centre + int2(dx, dy), int2(0, 0), maxIdx);
-        const float3 pLow = Sanitize3(gIn1[q].rgb);
-        const float3 nLow = Sanitize3(gIn2[q].rgb);
+        const float3 pLow = gIn1[q].rgb;
+        const float3 nLow = gIn2[q].rgb;
         const float3 eLow = nLow - pLow;
         const float3 diff = pLow - proxyFull;
         const float2 dxy = float2(q) - uLow;
@@ -258,9 +258,9 @@ void HostResolve(uint3 id : SV_DispatchThreadID) {
       }
     }
     if (wSum > 1e-8f) {
-      residual = acc / wSum;
+      residual = Sanitize3(acc / wSum);
     } else {
-      residual = Sanitize3(gIn2.SampleLevel(gLin, uv, 0).rgb) - Sanitize3(gIn1.SampleLevel(gLin, uv, 0).rgb);
+      residual = Sanitize3(gIn2.SampleLevel(gLin, uv, 0).rgb - gIn1.SampleLevel(gLin, uv, 0).rgb);
     }
   }
 
@@ -528,7 +528,7 @@ float2 LoadMv(int2 q, int2 mlo, int2 mhi) {
 
 // 6. ComposeFinish: fused 4px/10px moving-border rim guard + Live Flow 5-tap EdgeGuard +
 //    low-light shadow denoise + Gain + Keep Colours + Near-Black/Highlight Guards +
-//    single tone-scaled PrismFinish + 10x10 LDS CAS + Grade + Compare Split +
+//    single tone-scaled PrismFinish + 16x16 LDS CAS + Grade + Compare Split +
 //    smooth proportional Dual-UAV HUD preserve (using TypedUAVLoad when flags & 128u).
 //    t0 = W0 (.rgb = encoded input, .a = smooth HUD weight), t1 = cur, t2 = RimV, t3 = MV.
 float3 ComposeAt(int2 p, int2 hi) {
@@ -538,7 +538,7 @@ float3 ComposeAt(int2 p, int2 hi) {
   const float3 nrHere = Sanitize3(gIn1[pc].rgb);
   float3 delta = nrHere - here;
 
-  // Dynamic 4px/10px moving-border rim guard (0% cost & 0% static detail subtraction when still).
+  // Dynamic 4px/10px two-stage moving-border rim guard (0% cost & 0% static detail subtraction when still).
   float border = 0.f;
   if ((flags & 32u) != 0u && rimGain > 0.f && mvW > 0u && mvH > 0u) {
     const float2 toMv = float2(mvW, mvH) * invDst;
@@ -548,17 +548,19 @@ float3 ComposeAt(int2 p, int2 hi) {
     const float2 m0 = LoadMv(q, mlo, mhi);
     const int2 r0x = int2(max(1, int(round(4.f * toMv.x))), 0);
     const int2 r0y = int2(0, max(1, int(round(4.f * toMv.y))));
-    const int2 r1x = int2(max(2, int(round(10.f * toMv.x))), 0);
-    const int2 r1y = int2(0, max(2, int(round(10.f * toMv.y))));
     float spread = 0.f;
     spread = max(spread, length(LoadMv(q + r0x, mlo, mhi) - m0));
     spread = max(spread, length(LoadMv(q - r0x, mlo, mhi) - m0));
     spread = max(spread, length(LoadMv(q + r0y, mlo, mhi) - m0));
     spread = max(spread, length(LoadMv(q - r0y, mlo, mhi) - m0));
-    spread = max(spread, length(LoadMv(q + r1x, mlo, mhi) - m0));
-    spread = max(spread, length(LoadMv(q - r1x, mlo, mhi) - m0));
-    spread = max(spread, length(LoadMv(q + r1y, mlo, mhi) - m0));
-    spread = max(spread, length(LoadMv(q - r1y, mlo, mhi) - m0));
+    [branch] if (spread > 0.5f || dot(m0, m0) > 0.25f) {
+      const int2 r1x = int2(max(2, int(round(10.f * toMv.x))), 0);
+      const int2 r1y = int2(0, max(2, int(round(10.f * toMv.y))));
+      spread = max(spread, length(LoadMv(q + r1x, mlo, mhi) - m0));
+      spread = max(spread, length(LoadMv(q - r1x, mlo, mhi) - m0));
+      spread = max(spread, length(LoadMv(q + r1y, mlo, mhi) - m0));
+      spread = max(spread, length(LoadMv(q - r1y, mlo, mhi) - m0));
+    }
     border = saturate((spread - 1.0f) / 3.5f);
     [branch] if (border > 0.001f) {
       static const int2 kCross[5] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
@@ -594,37 +596,45 @@ float3 ComposeAt(int2 p, int2 hi) {
         lMax = max(lMax, lq);
       }
       const float lRange = lMax - lMin;
-      if (eg > 0.f && (border > 0.001f || lRange > 0.06f)) {
-        const float kExp = (dark > 0.f) ? lerp(120.f, 200.f, dark) : 120.f;
-        const float ctrW = (border > 0.001f) ? 4.f : 6.f;
-        float3 sumD = 0.f;
-        float sumW = 0.f;
-        [unroll] for (int i = 0; i < 5; ++i) {
-          const int2 qc = clamp(pc + kCross5[i], int2(0, 0), hi);
-          const float gap = lTap[i] - lHere;
-          const float sim = exp2(-gap * gap * kExp * 1.44269504f);
-          const float baseW = (i == 0) ? ctrW : 1.f;
-          const float w = baseW * (1.f - eg + eg * sim) + 1e-5f;
-          const float3 dq = (i == 0) ? delta : (Sanitize3(gIn1[qc].rgb) - hTap[i]);
-          sumD += dq * w;
-          sumW += w;
-        }
-        delta = sumD / sumW;
-      }
-      [branch] if (dark > 0.001f) {
-        float3 sumH = here;
-        float3 sumD = delta;
-        float sumW = 1.f;
+      const bool doEg = eg > 0.f && (border > 0.001f || lRange > 0.06f);
+      const bool doDark = dark > 0.001f;
+      if (doEg || doDark) {
+        float3 dTap[5];
+        dTap[0] = delta;
         [unroll] for (int i = 1; i < 5; ++i) {
           const int2 qc = clamp(pc + kCross5[i], int2(0, 0), hi);
-          const float gap = lTap[i] - lHere;
-          const float w = exp2(-gap * gap * 288.539008f);
-          sumH += hTap[i] * w;
-          sumD += (Sanitize3(gIn1[qc].rgb) - hTap[i]) * w;
-          sumW += w;
+          dTap[i] = Sanitize3(gIn1[qc].rgb) - hTap[i];
         }
-        here = lerp(here, sumH / sumW, dark);
-        delta = lerp(delta, sumD / sumW, dark);
+        if (doEg) {
+          const float kExp = (dark > 0.f) ? lerp(120.f, 200.f, dark) : 120.f;
+          const float ctrW = (border > 0.001f) ? 4.f : 6.f;
+          float3 sumD = 0.f;
+          float sumW = 0.f;
+          [unroll] for (int i = 0; i < 5; ++i) {
+            const float gap = lTap[i] - lHere;
+            const float sim = exp2(-gap * gap * kExp * 1.44269504f);
+            const float baseW = (i == 0) ? ctrW : 1.f;
+            const float w = baseW * (1.f - eg + eg * sim) + 1e-5f;
+            sumD += dTap[i] * w;
+            sumW += w;
+          }
+          delta = sumD / sumW;
+          dTap[0] = delta;
+        }
+        [branch] if (doDark) {
+          float3 sumH = here;
+          float3 sumD = delta;
+          float sumW = 1.f;
+          [unroll] for (int i = 1; i < 5; ++i) {
+            const float gap = lTap[i] - lHere;
+            const float w = exp2(-gap * gap * 288.539008f);
+            sumH += hTap[i] * w;
+            sumD += dTap[i] * w;
+            sumW += w;
+          }
+          here = lerp(here, sumH / sumW, dark);
+          delta = lerp(delta, sumD / sumW, dark);
+        }
       }
     }
   }
@@ -644,54 +654,73 @@ float3 ComposeAt(int2 p, int2 hi) {
   }
 
   float3 target;
+  const bool doGuards = (flags & 64u) != 0u && (extra2 > 0.f || extra3 > 0.f);
+  const bool doPrism = (flags & 16u) != 0u && extra1 > 0.f;
   if (encoding == 1u) {
-    const bool sdrFit = (flags & 1u) != 0u;
-    const float3 w0_lin = max(SrgbToLinear(here), 0.f);
-    float3 v_lin = max(SrgbToLinear(sig), 0.f);
-    if ((flags & 64u) != 0u && (extra2 > 0.f || extra3 > 0.f)) {
-      v_lin = AutoGuards(v_lin, w0_lin, extra2, extra3, sdrFit);
+    if (!doPrism && !doGuards) {
+      target = sig;
+    } else {
+      bool needLin = doPrism;
+      if (!needLin) {
+        const float lHere = dot(here, kLuma709);
+        const float lSig = dot(sig, kLuma709);
+        const float mxSig = max(sig.r, max(sig.g, sig.b));
+        needLin = !(lHere > 0.16f && lHere < 0.78f && lSig > lHere * 0.55f && mxSig <= 1.0f);
+      }
+      if (needLin) {
+        const bool sdrFit = (flags & 1u) != 0u;
+        const float3 w0_lin = max(SrgbToLinear(here), 0.f);
+        float3 v_lin = max(SrgbToLinear(sig), 0.f);
+        if (doGuards) {
+          v_lin = AutoGuards(v_lin, w0_lin, extra2, extra3, sdrFit);
+        }
+        if (doPrism) {
+          v_lin = PrismFinish(v_lin, saturate(extra1));
+        }
+        target = LinearToSrgb(max(v_lin, 0.f));
+      } else {
+        target = sig;
+      }
     }
-    if ((flags & 16u) != 0u && extra1 > 0.f) {
-      v_lin = PrismFinish(v_lin, saturate(extra1));
-    }
-    target = LinearToSrgb(max(v_lin, 0.f));
   } else {
-    if ((flags & 64u) != 0u && (extra2 > 0.f || extra3 > 0.f)) {
+    if (doGuards) {
       sig = AutoGuards(sig, here, extra2, extra3, false);
+    }
+    if (doPrism) {
+      sig = PrismFinish(sig, saturate(extra1));
     }
     target = sig;
   }
   return Sanitize3(target);
 }
 
-groupshared float3 gCasTile[10][10];
+groupshared float3 gCasTile[16][16];
 
-[RootSignature(QCN_ROOT)] [numthreads(8, 8, 1)]
-void ComposeFinish(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
-  const int2 p = int2(id.xy);
+[RootSignature(QCN_ROOT)] [numthreads(16, 16, 1)]
+void ComposeFinish(uint3 gid : SV_GroupID, uint3 gtid : SV_GroupThreadID) {
   const int2 hi = int2(int(dstW) - 1, int(dstH) - 1);
+  int2 p;
   float3 c;
   if (sharp > 0.f) {
-    const float3 center = ComposeAt(p, hi);
-    gCasTile[gtid.y + 1][gtid.x + 1] = center;
-    if (gtid.x == 0) gCasTile[gtid.y + 1][0] = ComposeAt(p + int2(-1, 0), hi);
-    if (gtid.x == 7) gCasTile[gtid.y + 1][9] = ComposeAt(p + int2( 1, 0), hi);
-    if (gtid.y == 0) gCasTile[0][gtid.x + 1] = ComposeAt(p + int2(0, -1), hi);
-    if (gtid.y == 7) gCasTile[9][gtid.x + 1] = ComposeAt(p + int2(0,  1), hi);
+    p = int2(gid.xy) * 14 + int2(gtid.xy) - 1;
+    const float3 center = ComposeAt(clamp(p, int2(0, 0), hi), hi);
+    gCasTile[gtid.y][gtid.x] = center;
     GroupMemoryBarrierWithGroupSync();
-    if (id.x >= dstW || id.y >= dstH) return;
+    if (gtid.x < 1u || gtid.x > 14u || gtid.y < 1u || gtid.y > 14u ||
+        p.x < 0 || p.y < 0 || p.x >= int(dstW) || p.y >= int(dstH)) return;
     c = center;
-    const float3 n = gCasTile[gtid.y][gtid.x + 1];
-    const float3 s = gCasTile[gtid.y + 2][gtid.x + 1];
-    const float3 w = gCasTile[gtid.y + 1][gtid.x];
-    const float3 e = gCasTile[gtid.y + 1][gtid.x + 2];
+    const float3 n = gCasTile[gtid.y - 1u][gtid.x];
+    const float3 s = gCasTile[gtid.y + 1u][gtid.x];
+    const float3 w = gCasTile[gtid.y][gtid.x - 1u];
+    const float3 e = gCasTile[gtid.y][gtid.x + 1u];
     const float3 mn = min(c, min(min(n, s), min(e, w)));
     const float3 mx = max(c, max(max(n, s), max(e, w)));
     const float3 amp = sqrt(saturate(min(mn, 1.f - mx) / max(mx, 1e-4f)));
     const float3 k = amp * (-lerp(0.f, 0.2f, saturate(sharp)));
     c = (c + (n + s + e + w) * k) / (1.f + 4.f * k);
   } else {
-    if (id.x >= dstW || id.y >= dstH) return;
+    p = int2(gid.xy) * 16 + int2(gtid.xy);
+    if (p.x >= int(dstW) || p.y >= int(dstH)) return;
     c = ComposeAt(p, hi);
   }
   if (bright != 0.f || contrast != 0.f || sat != 0.f || warm != 0.f) {
@@ -700,7 +729,7 @@ void ComposeFinish(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID
   const float4 w0 = gIn0[p];
   if (compare > 0.f) {
     const float splitX = compare * float(dstW);
-    const float px = float(id.x) + 0.5f;
+    const float px = float(p.x) + 0.5f;
     if (px < splitX - 1.f) {
       c = Sanitize3(w0.rgb);
     } else if (px < splitX + 1.f) {
