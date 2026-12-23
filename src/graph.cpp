@@ -50,6 +50,7 @@ struct State {
   dx12::ResourceGraveyard graveyard;
 
   uint32_t w = 0, h = 0;
+  uint32_t rim_w = 0, rim_h_dim = 0;
   std::array<ComPtr<ID3D12Resource>, 3> full;     // w0 (encoded), w1 (cur), w2 (spare)
   ComPtr<ID3D12Resource> rim_h, rim_v, delta;     // FP16 rim blur & clean delta
   std::array<ComPtr<ID3D12Resource>, 2> low_in, low_out;
@@ -117,21 +118,16 @@ void Dispatch(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso,
               ID3D12Resource* in0, ID3D12Resource* in1 = nullptr,
               ID3D12Resource* in2 = nullptr, ID3D12Resource* mv = nullptr) {
   ID3D12Device* dev = g_state.device;
-  const uint32_t base = g_state.desc.AllocateBlock(10);
+  const uint32_t base = g_state.desc.AllocateBlock(5);
   CreateUav(dev, g_state.desc.Cpu(base + 0), out0);
-  CreateUav(dev, g_state.desc.Cpu(base + 1), nullptr);
-  CreateUav(dev, g_state.desc.Cpu(base + 2), nullptr);
-  CreateUav(dev, g_state.desc.Cpu(base + 3), nullptr);
-  CreateSrv(dev, g_state.desc.Cpu(base + 4), in0);
-  CreateSrv(dev, g_state.desc.Cpu(base + 5), in1);
-  CreateSrv(dev, g_state.desc.Cpu(base + 6), in2);
-  CreateSrv(dev, g_state.desc.Cpu(base + 7), mv, DXGI_FORMAT_R16G16_FLOAT);
-  CreateSrv(dev, g_state.desc.Cpu(base + 8), nullptr);
-  CreateSrv(dev, g_state.desc.Cpu(base + 9), nullptr);
+  CreateSrv(dev, g_state.desc.Cpu(base + 1), in0);
+  CreateSrv(dev, g_state.desc.Cpu(base + 2), in1);
+  CreateSrv(dev, g_state.desc.Cpu(base + 3), in2);
+  CreateSrv(dev, g_state.desc.Cpu(base + 4), mv, DXGI_FORMAT_R16G16_FLOAT);
   list->SetPipelineState(pso);
   list->SetComputeRoot32BitConstants(0, 32, &cb, 0);
   list->SetComputeRootDescriptorTable(1, g_state.desc.Gpu(base + 0));
-  list->SetComputeRootDescriptorTable(2, g_state.desc.Gpu(base + 4));
+  list->SetComputeRootDescriptorTable(2, g_state.desc.Gpu(base + 1));
   list->Dispatch((cb.dstW + 7u) / 8u, (cb.dstH + 7u) / 8u, 1u);
 }
 
@@ -143,14 +139,18 @@ bool EnsureFullResources(ID3D12Device* dev, uint32_t w, uint32_t h) {
   g_state.graveyard.Retire(std::move(g_state.delta));
   const auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   constexpr DXGI_FORMAT kWork = DXGI_FORMAT_R16G16B16A16_FLOAT;
+  const uint32_t rw = std::max(1u, (w + 1u) / 2u);
+  const uint32_t rh = std::max(1u, (h + 1u) / 2u);
   g_state.full[0] = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN W0");
   g_state.full[1] = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN W1");
   g_state.full[2] = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN W2");
-  g_state.rim_h   = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN RimH");
-  g_state.rim_v   = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN RimV");
+  g_state.rim_h   = dx12::CreateTex2D(dev, rw, rh, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN RimH");
+  g_state.rim_v   = dx12::CreateTex2D(dev, rw, rh, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN RimV");
   g_state.delta   = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN Delta");
   g_state.w = w;
   g_state.h = h;
+  g_state.rim_w = rw;
+  g_state.rim_h_dim = rh;
   return g_state.full[0] && g_state.full[1] && g_state.full[2] && g_state.rim_h && g_state.rim_v && g_state.delta;
 }
 
@@ -226,6 +226,10 @@ bool RunNrPass(ID3D12GraphicsCommandList* list, int pass, ID3D12Resource* in_res
   f.params->Set(ngx::keys::ENABLED, 1);
   f.params->Set(ngx::keys::USE_AUTO_MASK, 1);
   f.params->Set(ngx::keys::UI_CORRECTION, 1);
+  f.params->Set(ngx::keys::NGX_JITTER_X, guides.jitter_x);
+  f.params->Set(ngx::keys::NGX_JITTER_Y, guides.jitter_y);
+  f.params->Set(ngx::keys::JITTER_X, guides.jitter_x);
+  f.params->Set(ngx::keys::JITTER_Y, guides.jitter_y);
 
   dx12::Transition(list, in_res, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   const NVSDK_NGX_Result r = ngx::EvaluateNrFeature(list, f.handle, f.params);
@@ -398,6 +402,9 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       Constants hr = base;
       hr.srcW = pw; hr.srcH = ph; hr.dstW = w; hr.dstH = h;
       hr.damp = std::clamp(s.pass[p].damp, 0.f, 1.5f);
+      // OptiScaler Superior cubic scale-adaptive range sigma (0.015 @ 0.50x -> 0.008856 @ 0.90x -> 0.003 @ 1.00x).
+      const float t = std::clamp((sc - 0.5f) / 0.5f, 0.f, 1.f);
+      hr.sigmaRgb = 0.015f - 0.012f * (t * t * t);
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       dx12::Transition(list, g_state.low_in[idx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       dx12::Transition(list, g_state.low_out[idx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
@@ -417,14 +424,27 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
   if (base.rimGain > 0.f) {
-    Constants bh = base; bh.flags = (base.flags & 1u) | 2u;          // horiz, subMode (A-B)
+    // Half-res separable RimBlur (radius=8, step=1) preserves the exact 16px 4K footprint at 4x fewer pixels.
+    Constants bh = base;
+    bh.dstW = g_state.rim_w; bh.dstH = g_state.rim_h_dim;
+    bh.rimRadius = 8; bh.rimStep = 1;
+    bh.flags = (base.flags & 1u) | 2u;          // horiz, subMode (A-B)
     Dispatch(list, g_state.pso_rim_blur.Get(), bh, g_state.rim_h.Get(), g_state.full[0].Get(), cur, g_state.full[0].Get());
     dx12::Transition(list, g_state.rim_h.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Constants bv = base; bv.flags = (base.flags & 1u) | 4u;          // vert, copy mode
+    Constants bv = base;
+    bv.dstW = g_state.rim_w; bv.dstH = g_state.rim_h_dim;
+    bv.rimRadius = 8; bv.rimStep = 1;
+    bv.flags = (base.flags & 1u) | 4u;          // vert, copy mode
     Dispatch(list, g_state.pso_rim_blur.Get(), bv, g_state.rim_v.Get(), g_state.full[0].Get(), g_state.rim_h.Get());
     dx12::Transition(list, g_state.rim_h.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    Dispatch(list, g_state.pso_rim_fix.Get(), base, g_state.delta.Get(), g_state.full[0].Get(), cur, g_state.rim_v.Get(), guides.motion);
+    // Scale low-res MVs into output pixels for RimFix's motion-border detector (keep raw scale for nvngx_dlssnr.dll).
+    Constants rf = base;
+    const float rx = (guides.motion && guides.mv_w > 0 && guides.low_res_mv) ? (static_cast<float>(w) / static_cast<float>(guides.mv_w)) : 1.f;
+    const float ry = (guides.motion && guides.mv_h > 0 && guides.low_res_mv) ? (static_cast<float>(h) / static_cast<float>(guides.mv_h)) : 1.f;
+    rf.mvScaleX = guides.mv_scale_x * rx;
+    rf.mvScaleY = guides.mv_scale_y * ry;
+    Dispatch(list, g_state.pso_rim_fix.Get(), rf, g_state.delta.Get(), g_state.full[0].Get(), cur, g_state.rim_v.Get(), guides.motion);
     dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   } else {
     Dispatch(list, g_state.pso_rim_fix.Get(), base, g_state.delta.Get(), g_state.full[0].Get(), cur, nullptr, nullptr);

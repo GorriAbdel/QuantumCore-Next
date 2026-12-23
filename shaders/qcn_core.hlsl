@@ -4,8 +4,8 @@
 
 #define QCN_ROOT \
   "RootConstants(num32BitConstants=32, b0), " \
-  "DescriptorTable(UAV(u0, numDescriptors=4)), " \
-  "DescriptorTable(SRV(t0, numDescriptors=6)), " \
+  "DescriptorTable(UAV(u0, numDescriptors=1)), " \
+  "DescriptorTable(SRV(t0, numDescriptors=4)), " \
   "StaticSampler(s0, filter=FILTER_MIN_MAG_LINEAR_MIP_POINT, " \
   "addressU=TEXTURE_ADDRESS_CLAMP, addressV=TEXTURE_ADDRESS_CLAMP, addressW=TEXTURE_ADDRESS_CLAMP)"
 
@@ -171,8 +171,8 @@ void HostResolve(uint3 id : SV_DispatchThreadID) {
   gOut0[id.xy] = float4(outC, 1.f);
 }
 
-// 4. RimBlur: Live Flow verbatim 18_0x6ec80 separable cross-bilateral delta blur (radius=16, step=2, sigmaR=0.06).
-// t0 = guide (NR_in), t1 = A (NR_out if mode 0, horiz blur if mode 1), t2 = B (NR_in if mode 0), u0 = blurred delta.
+// 4. RimBlur: Live Flow 18_0x6ec80 separable cross-bilateral delta blur (supports half-res dstW x dstH, radius=8, step=1).
+// t0 = guide (NR_in, full-res), t1 = A (NR_out if mode 0, horiz blur if mode 1), t2 = B (NR_in if mode 0), u0 = blurred delta.
 [RootSignature(QCN_ROOT)] [numthreads(8, 8, 1)]
 void RimBlur(uint3 id : SV_DispatchThreadID) {
   if (id.x >= dstW || id.y >= dstH) return;
@@ -182,7 +182,9 @@ void RimBlur(uint3 id : SV_DispatchThreadID) {
   const bool subMode = (flags & 4u) == 0u;
   const int rad = clamp(rimRadius, 1, 32);
   const int stp = max(1, rimStep);
-  const float lc = dot(Sanitize3(gIn0[p].rgb), kLuma601);
+  const float2 invDst = 1.f / float2(dstW, dstH);
+  const float2 uv = (float2(p) + 0.5f) * invDst;
+  const float lc = dot(Sanitize3(gIn0.SampleLevel(gLin, uv, 0).rgb), kLuma601);
   const float ss = max(1.f, float(rad) * 0.5f);
   const float invSs = 1.f / (2.f * ss * ss);
   const float sr = max(rimSigmaR, 1e-4f);
@@ -190,10 +192,12 @@ void RimBlur(uint3 id : SV_DispatchThreadID) {
   float3 acc = 0.f;
   float wsum = 0.f;
   [loop] for (int k = -rad; k <= rad; k += stp) {
-    const int2 q = clamp(p + dir * k, int2(0, 0), hi);
-    const float dl = dot(Sanitize3(gIn0[q].rgb), kLuma601) - lc;
+    const float2 tapUv = saturate(uv + float2(dir * k) * invDst);
+    const float dl = dot(Sanitize3(gIn0.SampleLevel(gLin, tapUv, 0).rgb), kLuma601) - lc;
     const float w = exp(-float(k * k) * invSs - dl * dl * invSr);
-    const float3 s = subMode ? (Sanitize3(gIn1[q].rgb) - Sanitize3(gIn2[q].rgb)) : Sanitize3(gIn1[q].rgb);
+    const float3 s = subMode
+        ? (Sanitize3(gIn1.SampleLevel(gLin, tapUv, 0).rgb) - Sanitize3(gIn2.SampleLevel(gLin, tapUv, 0).rgb))
+        : Sanitize3(gIn1[clamp(p + dir * k, int2(0, 0), hi)].rgb);
     acc += s * w;
     wsum += w;
   }
@@ -205,28 +209,29 @@ float2 LoadMv(int2 q, int2 mlo, int2 mhi) {
   return (isfinite(m.x) && isfinite(m.y)) ? m : float2(0.f, 0.f);
 }
 
-// 5. RimFix: Live Flow verbatim 19_0x6f150 motion-border 2-ring (5px/12px) rim suppression.
-// t0 = NR_in, t1 = NR_out, t2 = RimBlur output, t3 = raw MV, u0 = clean delta.
+// 5. RimFix: Live Flow 19_0x6f150 motion-border 2-ring (5px/12px) rim suppression with 5-tap isotropic cross.
+// t0 = NR_in, t1 = NR_out, t2 = RimBlur output (full or half-res), t3 = raw MV, u0 = clean delta.
 [RootSignature(QCN_ROOT)] [numthreads(8, 8, 1)]
 void RimFix(uint3 id : SV_DispatchThreadID) {
   if (id.x >= dstW || id.y >= dstH) return;
   const int2 p = int2(id.xy);
   const int2 hi = int2(int(dstW) - 1, int(dstH) - 1);
+  const float2 invDst = 1.f / float2(dstW, dstH);
   const float3 d = Sanitize3(gIn1[p].rgb) - Sanitize3(gIn0[p].rgb);
   if (rimGain <= 0.f) {
     gOut0[p] = float4(d, 0.f);
     return;
   }
+  static const int2 kCross[5] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
   float3 e = 0.f;
-  [unroll] for (int y = -1; y <= 1; ++y) {
-    [unroll] for (int x = -1; x <= 1; ++x) {
-      const int2 q = clamp(p + int2(x, y), int2(0, 0), hi);
-      e += (Sanitize3(gIn1[q].rgb) - Sanitize3(gIn0[q].rgb)) - Sanitize3(gIn2[q].rgb);
-    }
+  [unroll] for (int i = 0; i < 5; ++i) {
+    const int2 q = clamp(p + kCross[i], int2(0, 0), hi);
+    const float3 blurQ = Sanitize3(gIn2.SampleLevel(gLin, (float2(q) + 0.5f) * invDst, 0).rgb);
+    e += (Sanitize3(gIn1[q].rgb) - Sanitize3(gIn0[q].rgb)) - blurQ;
   }
   float g = saturate(rimGain);
   if (mvW > 0u && mvH > 0u) {
-    const float2 toMv = float2(mvW, mvH) / float2(dstW, dstH);
+    const float2 toMv = float2(mvW, mvH) * invDst;
     const int2 mlo = int2(mvBaseX, mvBaseY);
     const int2 mhi = mlo + int2(int(mvW) - 1, int(mvH) - 1);
     const int2 q = mlo + int2((float2(p) + 0.5f) * toMv);
@@ -242,13 +247,13 @@ void RimFix(uint3 id : SV_DispatchThreadID) {
       spread = max(spread, length(LoadMv(q - ry, mlo, mhi) - m0));
     }
     const float border = saturate((spread - 0.75f) / 3.25f);
-    g = min(1.f, g * (1.f + border));
+    g = lerp(g, min(1.f, g + 0.65f), border);
   }
-  gOut0[p] = float4(Sanitize3(d - g * (e * (1.f / 9.f))), 0.f);
+  gOut0[p] = float4(Sanitize3(d - g * (e * 0.2f)), 0.f);
 }
 
-// 6. ComposeFinish: fused Live Flow 04_0x510e0 (edge-guided composite, low-light 3x3 denoise, Keep Colours)
-//    + 21_0x707c0 (CAS sharpness with headroom scaling + constant-luma BT.709 grade).
+// 6. ComposeFinish: fused Live Flow 04_0x510e0 (5-tap edge-guided composite, low-light 3x3 denoise, Keep Colours)
+//    + 21_0x707c0 (10x10 LDS-cached CAS sharpness with headroom scaling + constant-luma BT.709 grade).
 // t0 = encoded original input (W0), t1 = clean delta (from RimFix), u0 = final output.
 float3 ComposeAt(int2 p, int2 hi) {
   float3 here = Sanitize3(gIn0[clamp(p, int2(0, 0), hi)].rgb);
@@ -277,19 +282,18 @@ float3 ComposeAt(int2 p, int2 hi) {
   if (edgeGuard <= 0.f && dark <= 0.f) {
     delta = Sanitize3(gIn1[clamp(p, int2(0, 0), hi)].rgb);
   } else {
+    static const int2 kCross[5] = {int2(0, 0), int2(-1, 0), int2(1, 0), int2(0, -1), int2(0, 1)};
+    const float kExp = (dark > 0.f) ? lerp(120.f, 200.f, dark) : 120.f;
     float3 sumD = 0.f;
     float sumW = 0.f;
-    [unroll] for (int dy = -1; dy <= 1; ++dy) {
-      [unroll] for (int dx = -1; dx <= 1; ++dx) {
-        const int2 q = clamp(p + int2(dx, dy), int2(0, 0), hi);
-        const float gap = dot(Sanitize3(gIn0[q].rgb), kLuma601) - lH;
-        const float kExp = (dark > 0.f) ? lerp(50.f, 200.f, dark) : 50.f;
-        const float sim = exp(-gap * gap * kExp);
-        const float baseW = (dx == 0 && dy == 0) ? 2.f : 1.f;
-        const float w = baseW * (1.f - edgeGuard + edgeGuard * sim) + 1e-5f;
-        sumD += Sanitize3(gIn1[q].rgb) * w;
-        sumW += w;
-      }
+    [unroll] for (int i = 0; i < 5; ++i) {
+      const int2 q = clamp(p + kCross[i], int2(0, 0), hi);
+      const float gap = dot(Sanitize3(gIn0[q].rgb), kLuma601) - lH;
+      const float sim = exp(-gap * gap * kExp);
+      const float baseW = (i == 0) ? 4.f : 1.f;
+      const float w = baseW * (1.f - edgeGuard + edgeGuard * sim) + 1e-5f;
+      sumD += Sanitize3(gIn1[q].rgb) * w;
+      sumW += w;
     }
     delta = sumD / sumW;
   }
@@ -308,22 +312,36 @@ float3 ComposeAt(int2 p, int2 hi) {
   return Sanitize3(target);
 }
 
+groupshared float3 gCasTile[10][10];
+
 [RootSignature(QCN_ROOT)] [numthreads(8, 8, 1)]
-void ComposeFinish(uint3 id : SV_DispatchThreadID) {
-  if (id.x >= dstW || id.y >= dstH) return;
+void ComposeFinish(uint3 id : SV_DispatchThreadID, uint3 gtid : SV_GroupThreadID) {
   const int2 p = int2(id.xy);
   const int2 hi = int2(int(dstW) - 1, int(dstH) - 1);
-  float3 c = ComposeAt(p, hi);
+  float3 c;
   if (sharp > 0.f) {
-    const float3 n = ComposeAt(p + int2(0, -1), hi);
-    const float3 s = ComposeAt(p + int2(0,  1), hi);
-    const float3 e = ComposeAt(p + int2( 1, 0), hi);
-    const float3 w = ComposeAt(p + int2(-1, 0), hi);
+    // Uniform CB branch: all threads in group enter barrier safely before bounds early-out.
+    const float3 center = ComposeAt(p, hi);
+    gCasTile[gtid.y + 1][gtid.x + 1] = center;
+    if (gtid.x == 0) gCasTile[gtid.y + 1][0] = ComposeAt(p + int2(-1, 0), hi);
+    if (gtid.x == 7) gCasTile[gtid.y + 1][9] = ComposeAt(p + int2( 1, 0), hi);
+    if (gtid.y == 0) gCasTile[0][gtid.x + 1] = ComposeAt(p + int2(0, -1), hi);
+    if (gtid.y == 7) gCasTile[9][gtid.x + 1] = ComposeAt(p + int2(0,  1), hi);
+    GroupMemoryBarrierWithGroupSync();
+    if (id.x >= dstW || id.y >= dstH) return;
+    c = center;
+    const float3 n = gCasTile[gtid.y][gtid.x + 1];
+    const float3 s = gCasTile[gtid.y + 2][gtid.x + 1];
+    const float3 w = gCasTile[gtid.y + 1][gtid.x];
+    const float3 e = gCasTile[gtid.y + 1][gtid.x + 2];
     const float3 mn = min(c, min(min(n, s), min(e, w)));
     const float3 mx = max(c, max(max(n, s), max(e, w)));
     const float3 amp = sqrt(saturate(min(mn, 1.f - mx) / max(mx, 1e-4f)));
     const float3 k = amp * (-lerp(0.f, 0.2f, saturate(sharp)));
     c = (c + (n + s + e + w) * k) / (1.f + 4.f * k);
+  } else {
+    if (id.x >= dstW || id.y >= dstH) return;
+    c = ComposeAt(p, hi);
   }
   if (bright != 0.f || contrast != 0.f || sat != 0.f || warm != 0.f) {
     c = Grade(c);

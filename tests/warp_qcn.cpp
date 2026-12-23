@@ -164,7 +164,7 @@ struct WarpCtx {
                 ID3D12Resource* in0, ID3D12Resource* in1 = nullptr,
                 ID3D12Resource* in2 = nullptr, ID3D12Resource* mv = nullptr) {
     const uint32_t base = cursor;
-    cursor += 10;
+    cursor += 5;
     auto cpu = [&](uint32_t i) {
       auto h = heap->GetCPUDescriptorHandleForHeapStart();
       h.ptr += static_cast<SIZE_T>(base + i) * stride;
@@ -189,13 +189,12 @@ struct WarpCtx {
       d.Format = r ? r->GetDesc().Format : null_fmt;
       dev->CreateShaderResourceView(r, &d, cpu(slot));
     };
-    uav(0, out0); uav(1, nullptr); uav(2, nullptr); uav(3, nullptr);
-    srv(4, in0); srv(5, in1); srv(6, in2); srv(7, mv, DXGI_FORMAT_R16G16_FLOAT);
-    srv(8, nullptr); srv(9, nullptr);
+    uav(0, out0);
+    srv(1, in0); srv(2, in1); srv(3, in2); srv(4, mv, DXGI_FORMAT_R16G16_FLOAT);
     list->SetPipelineState(pso);
     list->SetComputeRoot32BitConstants(0, 32, &cb, 0);
     list->SetComputeRootDescriptorTable(1, gpu(0));
-    list->SetComputeRootDescriptorTable(2, gpu(4));
+    list->SetComputeRootDescriptorTable(2, gpu(1));
     list->Dispatch((cb.dstW + 7u) / 8u, (cb.dstH + 7u) / 8u, 1u);
   }
 };
@@ -443,13 +442,14 @@ int main() try {
     auto t_nr = UploadFP16(ctx, W, H, nr_img);
     auto t_mv0 = UploadRG16F(ctx, W, H, mv_static);
     auto t_mv1 = UploadRG16F(ctx, W, H, mv_border);
-    auto t_rh = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    auto t_rv = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    constexpr uint32_t RW = W / 2, RH = H / 2;
+    auto t_rh = ctx.Tex2D(RW, RH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto t_rv = ctx.Tex2D(RW, RH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto t_d0 = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto t_d1 = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    Constants bh = BaseCB(W, H); bh.flags = 1u | 2u; bh.rimGain = 0.4f;
-    Constants bv = BaseCB(W, H); bv.flags = 1u | 4u; bv.rimGain = 0.4f;
+    Constants bh = BaseCB(W, H); bh.dstW = RW; bh.dstH = RH; bh.rimRadius = 8; bh.rimStep = 1; bh.flags = 1u | 2u; bh.rimGain = 0.4f;
+    Constants bv = BaseCB(W, H); bv.dstW = RW; bv.dstH = RH; bv.rimRadius = 8; bv.rimStep = 1; bv.flags = 1u | 4u; bv.rimGain = 0.4f;
     Constants rf = BaseCB(W, H); rf.rimGain = 0.4f; rf.mvW = W; rf.mvH = H;
     ctx.Begin();
     ctx.Dispatch(ctx.pso_rim_blur.Get(), bh, t_rh.Get(), t_base.Get(), t_nr.Get(), t_base.Get());

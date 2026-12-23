@@ -25,6 +25,7 @@ struct ProxyPair {
 // descriptor heaps created on our device match ReShade-proxied command lists. Falls back to native.
 ProxyPair ResolveReShadeProxy(const void* api_device, ID3D12Device* native_device,
                               const void* api_queue, ID3D12CommandQueue* native_queue);
+void InvalidateProxyCache();
 
 bool IsCopyableFormat(DXGI_FORMAT fmt);
 DXGI_FORMAT TypedViewFormat(DXGI_FORMAT fmt);

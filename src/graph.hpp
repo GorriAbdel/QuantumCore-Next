@@ -12,6 +12,9 @@ struct GuideInput {
   uint32_t d_x = 0, d_y = 0, d_w = 0, d_h = 0;
   bool depth_inverted = false;
   bool reset = false;
+  bool low_res_mv = false;
+  float jitter_x = 0.f;
+  float jitter_y = 0.f;
 };
 
 struct GraphStatus {

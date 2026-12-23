@@ -71,10 +71,10 @@ jobs:
           Copy-Item "build/Release/QuantumCoreNext.addon64" pkg/
           Copy-Item README.md pkg/
           Set-Content -Path pkg/BUILD.txt -Value $env:GITHUB_SHA -NoNewline
-          Compress-Archive -Path pkg/* -DestinationPath QuantumCoreNext-v0.1.1.zip -Force
-          (Get-FileHash QuantumCoreNext-v0.1.1.zip).Hash
+          Compress-Archive -Path pkg/* -DestinationPath QuantumCoreNext-v0.1.2.zip -Force
+          (Get-FileHash QuantumCoreNext-v0.1.2.zip).Hash
 
       - uses: actions/upload-artifact@v4
         with:
-          name: QuantumCoreNext-v0.1.1
-          path: QuantumCoreNext-v0.1.1.zip
+          name: QuantumCoreNext-v0.1.2
+          path: QuantumCoreNext-v0.1.2.zip

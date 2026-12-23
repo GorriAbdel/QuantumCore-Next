@@ -13,6 +13,13 @@ constexpr GUID kIdentityGuid = {0x7d5f24b1, 0x4c8e, 0x4e93, {0xa8, 0x11, 0x2d, 0
 // {92A4C713-6E1F-4B58-9C3D-48E7A120D5B6}
 constexpr GUID kTagGuid = {0x92a4c713, 0x6e1f, 0x4b58, {0x9c, 0x3d, 0x48, 0xe7, 0xa1, 0x20, 0xd5, 0xb6}};
 std::mutex g_identity_mutex;
+std::mutex g_proxy_cache_mutex;
+bool g_proxy_cached = false;
+const void* g_cached_api_dev = nullptr;
+ID3D12Device* g_cached_native_dev = nullptr;
+const void* g_cached_api_q = nullptr;
+ID3D12CommandQueue* g_cached_native_q = nullptr;
+ProxyPair g_cached_pair;
 
 bool IsReadableMemory(const void* ptr, size_t bytes) {
   if (ptr == nullptr) return false;
@@ -76,6 +83,13 @@ bool GetObjectTag(ID3D12Object* obj, uint64_t& out_tag) {
 ProxyPair ResolveReShadeProxy(const void* api_device, ID3D12Device* native_device,
                               const void* api_queue, ID3D12CommandQueue* native_queue) {
   using Microsoft::WRL::ComPtr;
+  {
+    std::scoped_lock lock(g_proxy_cache_mutex);
+    if (g_proxy_cached && api_device == g_cached_api_dev && native_device == g_cached_native_dev &&
+        api_queue == g_cached_api_q && native_queue == g_cached_native_q) {
+      return g_cached_pair;
+    }
+  }
   ProxyPair out;
   out.device = native_device;
   out.queue = native_queue;
@@ -113,7 +127,26 @@ ProxyPair ResolveReShadeProxy(const void* api_device, ID3D12Device* native_devic
       }
     }
   }
+  {
+    std::scoped_lock lock(g_proxy_cache_mutex);
+    g_proxy_cached = true;
+    g_cached_api_dev = api_device;
+    g_cached_native_dev = native_device;
+    g_cached_api_q = api_queue;
+    g_cached_native_q = native_queue;
+    g_cached_pair = out;
+  }
   return out;
+}
+
+void InvalidateProxyCache() {
+  std::scoped_lock lock(g_proxy_cache_mutex);
+  g_proxy_cached = false;
+  g_cached_api_dev = nullptr;
+  g_cached_native_dev = nullptr;
+  g_cached_api_q = nullptr;
+  g_cached_native_q = nullptr;
+  g_cached_pair = {};
 }
 
 bool IsCopyableFormat(DXGI_FORMAT fmt) {

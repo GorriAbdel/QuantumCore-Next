@@ -65,6 +65,10 @@ inline constexpr char RESET[] = "DLSSNR.Reset";
 inline constexpr char ENABLED[] = "DLSSNR.Enabled";
 inline constexpr char USE_AUTO_MASK[] = "DLSSNR.UseAutoMask";
 inline constexpr char UI_CORRECTION[] = "DLSSNR.UICorrection";
+inline constexpr char JITTER_X[] = "DLSSNR.JitterOffsetX";
+inline constexpr char JITTER_Y[] = "DLSSNR.JitterOffsetY";
+inline constexpr char NGX_JITTER_X[] = "Jitter.Offset.X";
+inline constexpr char NGX_JITTER_Y[] = "Jitter.Offset.Y";
 }  // namespace keys
 
 }  // namespace qcn::ngx

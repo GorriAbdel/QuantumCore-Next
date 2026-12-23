@@ -54,7 +54,14 @@ def host_resolve_pixel(px, py, src_w, src_h, dst_w, dst_h, proxy_full, p_low, n_
 
 def rim_gain_for_spread(rim_gain, spread):
     border = sat((spread - 0.75) / 3.25)
-    return min(1.0, rim_gain * (1.0 + border))
+    g = sat(rim_gain)
+    hi = min(1.0, g + 0.65)
+    return g * (1.0 - border) + hi * border
+
+
+def superior_range_sigma(model_scale):
+    t = sat((model_scale - 0.5) / 0.5)
+    return 0.015 - 0.012 * (t ** 3)
 
 
 def keep_colours(here, target, strength=1.0):
@@ -117,11 +124,20 @@ def test_rim_fix_motion_border():
     g_fast = rim_gain_for_spread(0.30, 16.0)
     assert abs(g_static - 0.30) < 1e-6
     assert abs(g_sub - 0.30) < 1e-6
-    assert abs(g_mid - 0.45) < 1e-3
-    assert abs(g_edge - 0.60) < 1e-6
-    assert abs(g_fast - 0.60) < 1e-6
+    assert abs(g_mid - 0.625) < 1e-3
+    assert abs(g_edge - 0.95) < 1e-6
+    assert abs(g_fast - 0.95) < 1e-6
     assert rim_gain_for_spread(0.80, 8.0) == 1.0
     print("PASS RimFix motion-border gating")
+
+
+def test_superior_range_sigma():
+    assert abs(superior_range_sigma(0.50) - 0.015) < 1e-6
+    assert abs(superior_range_sigma(0.70) - 0.014232) < 1e-6
+    assert abs(superior_range_sigma(0.90) - 0.008856) < 1e-6
+    assert abs(superior_range_sigma(1.00) - 0.003) < 1e-6
+    assert superior_range_sigma(0.90) < superior_range_sigma(0.70) < superior_range_sigma(0.50)
+    print("PASS Superior cubic rangeSigma curve")
 
 
 def test_keep_colours():
@@ -166,6 +182,7 @@ def test_finish_monotonicity_and_warmth_luma():
 if __name__ == "__main__":
     test_host_resolve_sharp_edge_and_fallback()
     test_rim_fix_motion_border()
+    test_superior_range_sigma()
     test_keep_colours()
     test_finish_monotonicity_and_warmth_luma()
     print("ALL QCN CPU MATH TESTS PASSED")
