@@ -21,13 +21,15 @@ using Microsoft::WRL::ComPtr;
 namespace qcn::graph {
 namespace {
 
+constexpr float kLog2E = 1.4426950408889634f;
+
 struct alignas(4) Constants {
   uint32_t srcW, srcH, dstW, dstH;
   uint32_t mvW, mvH, encoding, flags;
-  float gain, damp, rimGain, edgeGuard;
+  float gain, damp, rimGain, compare;
   float lowLight, keepColour, sharp, bright;
-  float contrast, sat, warm, sigmaRgb;
-  float sigmaXy, rimSigmaR;
+  float contrast, sat, warm, negInvSigRgb2;
+  float negInvSigXy2, rimSigmaR;
   int32_t rimRadius, rimStep;
   float mvScaleX, mvScaleY;
   uint32_t mvBaseX, mvBaseY;
@@ -45,14 +47,14 @@ struct FeatureSlot {
 struct State {
   ID3D12Device* device = nullptr;
   ComPtr<ID3D12RootSignature> root;
-  ComPtr<ID3D12PipelineState> pso_encode, pso_shrink, pso_resolve, pso_rim_blur, pso_rim_fix, pso_compose, pso_copy_guide;
+  ComPtr<ID3D12PipelineState> pso_encode, pso_shrink, pso_resolve, pso_rim_blur, pso_compose, pso_copy_guide;
   dx12::DescriptorRing desc;
   dx12::ResourceGraveyard graveyard;
 
   uint32_t w = 0, h = 0;
   uint32_t rim_w = 0, rim_h_dim = 0;
-  std::array<ComPtr<ID3D12Resource>, 3> full;     // w0 (encoded), w1 (cur), w2 (spare)
-  ComPtr<ID3D12Resource> rim_h, rim_v, delta;     // FP16 rim blur & clean delta
+  std::array<ComPtr<ID3D12Resource>, 3> full;   // w0 (encoded + HUD delta), w1 (cur), w2 (spare)
+  ComPtr<ID3D12Resource> rim_h, rim_v;          // Quarter-res FP16 rim blur
   std::array<ComPtr<ID3D12Resource>, 2> low_in, low_out;
   std::array<uint32_t, 2> low_w{}, low_h{};
   std::array<FeatureSlot, 3> feat;
@@ -114,20 +116,21 @@ void CreateUav(ID3D12Device* dev, D3D12_CPU_DESCRIPTOR_HANDLE dst, ID3D12Resourc
 }
 
 void Dispatch(ID3D12GraphicsCommandList* list, ID3D12PipelineState* pso,
-              const Constants& cb, ID3D12Resource* out0,
+              const Constants& cb, ID3D12Resource* out0, ID3D12Resource* out1,
               ID3D12Resource* in0, ID3D12Resource* in1 = nullptr,
               ID3D12Resource* in2 = nullptr, ID3D12Resource* mv = nullptr) {
   ID3D12Device* dev = g_state.device;
-  const uint32_t base = g_state.desc.AllocateBlock(5);
+  const uint32_t base = g_state.desc.AllocateBlock(6);
   CreateUav(dev, g_state.desc.Cpu(base + 0), out0);
-  CreateSrv(dev, g_state.desc.Cpu(base + 1), in0);
-  CreateSrv(dev, g_state.desc.Cpu(base + 2), in1);
-  CreateSrv(dev, g_state.desc.Cpu(base + 3), in2);
-  CreateSrv(dev, g_state.desc.Cpu(base + 4), mv, DXGI_FORMAT_R16G16_FLOAT);
+  CreateUav(dev, g_state.desc.Cpu(base + 1), out1);
+  CreateSrv(dev, g_state.desc.Cpu(base + 2), in0);
+  CreateSrv(dev, g_state.desc.Cpu(base + 3), in1);
+  CreateSrv(dev, g_state.desc.Cpu(base + 4), in2);
+  CreateSrv(dev, g_state.desc.Cpu(base + 5), mv, DXGI_FORMAT_R16G16_FLOAT);
   list->SetPipelineState(pso);
   list->SetComputeRoot32BitConstants(0, 32, &cb, 0);
   list->SetComputeRootDescriptorTable(1, g_state.desc.Gpu(base + 0));
-  list->SetComputeRootDescriptorTable(2, g_state.desc.Gpu(base + 1));
+  list->SetComputeRootDescriptorTable(2, g_state.desc.Gpu(base + 2));
   list->Dispatch((cb.dstW + 7u) / 8u, (cb.dstH + 7u) / 8u, 1u);
 }
 
@@ -136,22 +139,21 @@ bool EnsureFullResources(ID3D12Device* dev, uint32_t w, uint32_t h) {
   for (auto& r : g_state.full) g_state.graveyard.Retire(std::move(r));
   g_state.graveyard.Retire(std::move(g_state.rim_h));
   g_state.graveyard.Retire(std::move(g_state.rim_v));
-  g_state.graveyard.Retire(std::move(g_state.delta));
   const auto flags = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
   constexpr DXGI_FORMAT kWork = DXGI_FORMAT_R16G16B16A16_FLOAT;
-  const uint32_t rw = std::max(1u, (w + 1u) / 2u);
-  const uint32_t rh = std::max(1u, (h + 1u) / 2u);
+  // Quarter-res rim blur (radius=4, step=1) preserves exact 16px 4K footprint at 16x fewer pixels.
+  const uint32_t rw = std::max(1u, (w + 3u) / 4u);
+  const uint32_t rh = std::max(1u, (h + 3u) / 4u);
   g_state.full[0] = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN W0");
   g_state.full[1] = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN W1");
   g_state.full[2] = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN W2");
   g_state.rim_h   = dx12::CreateTex2D(dev, rw, rh, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN RimH");
   g_state.rim_v   = dx12::CreateTex2D(dev, rw, rh, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN RimV");
-  g_state.delta   = dx12::CreateTex2D(dev, w, h, kWork, flags, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, L"QCN Delta");
   g_state.w = w;
   g_state.h = h;
   g_state.rim_w = rw;
   g_state.rim_h_dim = rh;
-  return g_state.full[0] && g_state.full[1] && g_state.full[2] && g_state.rim_h && g_state.rim_v && g_state.delta;
+  return g_state.full[0] && g_state.full[1] && g_state.full[2] && g_state.rim_h && g_state.rim_v;
 }
 
 bool EnsureLowResources(ID3D12Device* dev, uint32_t idx, uint32_t w, uint32_t h) {
@@ -193,6 +195,10 @@ bool EnsureFeature(ID3D12GraphicsCommandList* list, int pass, uint32_t w, uint32
   return true;
 }
 
+int EffectiveStyle(int pass, const PassConfig& cfg, const Settings& s) {
+  return (pass == 0 || cfg.style < 0) ? s.style : cfg.style;
+}
+
 bool RunNrPass(ID3D12GraphicsCommandList* list, int pass, ID3D12Resource* in_res, ID3D12Resource* out_res,
                uint32_t w, uint32_t h, const PassConfig& cfg, const Settings& s, const GuideInput& guides, bool reset) {
   if (!EnsureFeature(list, pass, w, h, cfg.network)) return false;
@@ -218,10 +224,13 @@ bool RunNrPass(ID3D12GraphicsCommandList* list, int pass, ID3D12Resource* in_res
   f.params->Set(ngx::keys::DEPTH_H, guides.depth ? guides.d_h : 0u);
   f.params->Set(ngx::keys::DEPTH_INVERTED, guides.depth_inverted ? 1 : 0);
   f.params->Set(ngx::keys::INTENSITY, std::clamp(s.intensity, 0.f, 1.f));
-  f.params->Set(ngx::keys::LOCAL_TONE, pass == 0 ? std::clamp(s.local_tone, 0.f, 2.f) : 0.f);
+  // Match previous fork (work-qc-r8): send LOCAL_TONE to every active pass for full lighting power.
+  f.params->Set(ngx::keys::LOCAL_TONE, std::clamp(s.local_tone, 0.f, 2.f));
   f.params->Set(ngx::keys::LOCAL_STRUCTURE, std::clamp(s.local_structure, 0.f, 2.f));
-  f.params->Set(ngx::keys::SKIN_STRUCTURE, std::clamp(s.skin_structure, 0.f, 2.f));
-  f.params->Set(ngx::keys::STYLE, static_cast<unsigned int>(std::clamp(cfg.style, 0, 2)));
+  f.params->Set(ngx::keys::SKIN_STRUCTURE, std::clamp(s.skin_structure, 0.f, 2.5f));
+  const int eff_style = EffectiveStyle(pass, cfg, s);
+  const int native_style = (eff_style == 3) ? 0 : std::clamp(eff_style, 0, 2);
+  f.params->Set(ngx::keys::STYLE, static_cast<unsigned int>(native_style));
   f.params->Set(ngx::keys::RESET, reset ? 1 : 0);
   f.params->Set(ngx::keys::ENABLED, 1);
   f.params->Set(ngx::keys::USE_AUTO_MASK, 1);
@@ -259,7 +268,6 @@ bool Init(ID3D12Device* device) {
       MakePso(device, QCN_SHRINK, sizeof(QCN_SHRINK), g_state.pso_shrink) &&
       MakePso(device, QCN_HOSTRESOLVE, sizeof(QCN_HOSTRESOLVE), g_state.pso_resolve) &&
       MakePso(device, QCN_RIMBLUR, sizeof(QCN_RIMBLUR), g_state.pso_rim_blur) &&
-      MakePso(device, QCN_RIMFIX, sizeof(QCN_RIMFIX), g_state.pso_rim_fix) &&
       MakePso(device, QCN_COMPOSEFINISH, sizeof(QCN_COMPOSEFINISH), g_state.pso_compose) &&
       MakePso(device, QCN_COPYGUIDE, sizeof(QCN_COPYGUIDE), g_state.pso_copy_guide) &&
       g_state.desc.Init(device, 2048);
@@ -269,7 +277,7 @@ bool Init(ID3D12Device* device) {
   }
   g_state.device = device;
   g_state.logged_guides = false;
-  log::Info("QuantumCore-Next GPU graph initialized");
+  log::Info("QuantumCore-Next v0.2.0 GPU graph initialized (6 kernels, fused ComposeFinish, quarter-res RimBlur)");
   return true;
 }
 
@@ -285,16 +293,16 @@ void Shutdown(ID3D12Device* device) {
   for (auto& entry : g_state.retired_features) ReleaseFeature(entry.second);
   g_state.retired_features.clear();
   for (auto& r : g_state.full) r.Reset();
-  g_state.rim_h.Reset(); g_state.rim_v.Reset(); g_state.delta.Reset();
+  g_state.rim_h.Reset(); g_state.rim_v.Reset();
   for (auto& r : g_state.low_in) r.Reset();
   for (auto& r : g_state.low_out) r.Reset();
   g_state.graveyard.Clear();
   g_state.desc.Reset();
   g_state.pso_encode.Reset(); g_state.pso_shrink.Reset(); g_state.pso_resolve.Reset();
-  g_state.pso_rim_blur.Reset(); g_state.pso_rim_fix.Reset(); g_state.pso_compose.Reset();
-  g_state.pso_copy_guide.Reset();
+  g_state.pso_rim_blur.Reset(); g_state.pso_compose.Reset(); g_state.pso_copy_guide.Reset();
   g_state.root.Reset();
   g_state.w = g_state.h = 0;
+  g_state.rim_w = g_state.rim_h_dim = 0;
   g_state.low_w = {}; g_state.low_h = {};
   g_state.device = nullptr;
   g_state.logged_guides = false;
@@ -314,14 +322,15 @@ bool CopyGuide(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   ID3D12DescriptorHeap* heaps[] = {g_state.desc.Heap()};
   list->SetDescriptorHeaps(1, heaps);
   list->SetComputeRootSignature(g_state.root.Get());
-  Dispatch(list, g_state.pso_copy_guide.Get(), cb, dst_uav,
+  Dispatch(list, g_state.pso_copy_guide.Get(), cb, dst_uav, nullptr,
            is_depth ? src_srv : nullptr, nullptr, nullptr, is_depth ? nullptr : src_srv);
   return true;
 }
 
 bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
              ID3D12Resource* input_srv, ID3D12Resource* output_uav,
-             uint32_t w, uint32_t h, DXGI_FORMAT fmt, const GuideInput& guides) {
+             uint32_t w, uint32_t h, DXGI_FORMAT fmt, const GuideInput& guides,
+             ID3D12Resource* hud_back_srv, ID3D12Resource* hud_back_uav) {
   if (!list || !device || !input_srv || !output_uav || w < 256 || h < 256) return false;
   const Settings s = GetSettings();
   if (!s.enabled) return false;
@@ -331,6 +340,13 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   TickRetiredFeatures();
 
   const bool is_sdr = !dx12::IsHdrFormat(fmt);
+  const bool dual_hud = (hud_back_srv != nullptr && hud_back_uav != nullptr);
+  const int passes = std::clamp(s.passes, 1, 3);
+  bool prism_on = (s.style == 3);
+  for (int p = 0; p < passes; ++p) {
+    if (EffectiveStyle(p, s.pass[p], s) == 3) prism_on = true;
+  }
+
   Constants base = {};
   base.srcW = w; base.srcH = h;
   base.dstW = w; base.dstH = h;
@@ -344,39 +360,45 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   base.flags = is_sdr ? 1u : 0u;
   base.gain = s.intensity > 1.f ? std::clamp(s.intensity, 1.f, 3.f) : 1.f;
   base.damp = 1.f;
-  base.rimGain = std::clamp(s.rim_guard, 0.f, 1.f);
-  base.edgeGuard = std::clamp(s.edge_guard, 0.f, 1.f);
-  base.lowLight = std::clamp(s.low_light, 0.f, 1.f);
+  base.rimGain = 0.f;
+  base.compare = std::clamp(s.compare, 0.f, 1.f);
+  base.lowLight = 0.f;
   base.keepColour = std::clamp(s.keep_colours, 0.f, 1.f);
   base.sharp = std::clamp(s.sharpness, 0.f, 1.f);
   base.bright = std::clamp(s.brightness, -1.f, 1.f);
   base.contrast = std::clamp(s.contrast, -1.f, 1.f);
   base.sat = std::clamp(s.saturation, -1.f, 1.f);
   base.warm = std::clamp(s.warmth, -1.f, 1.f);
-  base.sigmaRgb = 0.015f;
-  base.sigmaXy = 3.0f;
+  const float default_sigma_xy = 3.0f;
+  base.negInvSigXy2 = -0.5f * kLog2E / (default_sigma_xy * default_sigma_xy);
   base.rimSigmaR = 0.06f;
-  base.rimRadius = 16;
-  base.rimStep = 2;
+  base.rimRadius = 4;
+  base.rimStep = 1;
 
   ID3D12DescriptorHeap* heaps[] = {g_state.desc.Heap()};
   list->SetDescriptorHeaps(1, heaps);
   list->SetComputeRootSignature(g_state.root.Get());
 
-  // 1. Encode input -> W0
-  Dispatch(list, g_state.pso_encode.Get(), base, g_state.full[0].Get(), input_srv);
+  // 1. Encode input -> W0 (.rgb = COMPRESS-prepared signal, .a = exact HUD delta when dual_hud)
+  Constants enc = base;
+  enc.flags = (is_sdr ? 1u : 0u) | (dual_hud ? 8u : 0u);
+  Dispatch(list, g_state.pso_encode.Get(), enc, g_state.full[0].Get(), nullptr,
+           input_srv, dual_hud ? hud_back_srv : nullptr);
   dx12::UavBarrier(list, g_state.full[0].Get());
 
-  // 2. Pass 1 (always native)
-  const int passes = std::clamp(s.passes, 1, 3);
+  // 2. Pass 1 (always full native resolution)
   if (!RunNrPass(list, 0, g_state.full[0].Get(), g_state.full[1].Get(), w, h, s.pass[0], s, guides, guides.reset)) return false;
   ID3D12Resource* cur = g_state.full[1].Get();
   ID3D12Resource* spare = g_state.full[2].Get();
 
   g_state.status.pass_w[0] = w;
   g_state.status.pass_h[0] = h;
+  for (int i = passes; i < 3; ++i) {
+    g_state.status.pass_w[i] = 0;
+    g_state.status.pass_h[i] = 0;
+  }
 
-  // 3. Passes 2..N: Shrink -> NR -> HostResolve (OptiScaler 3x3 joint-bilateral residual + Pass Damping)
+  // 3. Passes 2..N: fast 4-tap bilinear Shrink -> NR -> full-power exp2 HostResolve (damp = 1.0)
   for (int p = 1; p < passes; ++p) {
     const float sc = std::clamp(s.pass[p].scale, 0.50f, 1.00f);
     const uint32_t pw = std::max(64u, (static_cast<uint32_t>(std::lround(w * sc)) + 1u) & ~1u);
@@ -393,7 +415,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       Constants sh = base;
       sh.srcW = w; sh.srcH = h; sh.dstW = pw; sh.dstH = ph;
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      Dispatch(list, g_state.pso_shrink.Get(), sh, g_state.low_in[idx].Get(), cur);
+      Dispatch(list, g_state.pso_shrink.Get(), sh, g_state.low_in[idx].Get(), nullptr, cur);
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       dx12::UavBarrier(list, g_state.low_in[idx].Get());
       if (!RunNrPass(list, p, g_state.low_in[idx].Get(), g_state.low_out[idx].Get(), pw, ph, s.pass[p], s, guides, guides.reset)) return false;
@@ -401,14 +423,16 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
       list->SetComputeRootSignature(g_state.root.Get());
       Constants hr = base;
       hr.srcW = pw; hr.srcH = ph; hr.dstW = w; hr.dstH = h;
-      hr.damp = std::clamp(s.pass[p].damp, 0.f, 1.5f);
-      // OptiScaler Superior cubic scale-adaptive range sigma (0.015 @ 0.50x -> 0.008856 @ 0.90x -> 0.003 @ 1.00x).
+      hr.damp = 1.0f;
+      // Balanced cubic scale-adaptive range sigma (0.020 @ 0.50x -> 0.0159 @ 0.90x -> 0.012 @ 1.00x):
+      // prevents edge halo bleed without choking Pass 2/3 lighting punch.
       const float t = std::clamp((sc - 0.5f) / 0.5f, 0.f, 1.f);
-      hr.sigmaRgb = 0.015f - 0.012f * (t * t * t);
+      const float sigma_rgb = 0.020f - 0.008f * (t * t * t);
+      hr.negInvSigRgb2 = -0.5f * (1.f / 3.f) * kLog2E / (sigma_rgb * sigma_rgb);
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       dx12::Transition(list, g_state.low_in[idx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
       dx12::Transition(list, g_state.low_out[idx].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-      Dispatch(list, g_state.pso_resolve.Get(), hr, spare, cur, g_state.low_in[idx].Get(), g_state.low_out[idx].Get());
+      Dispatch(list, g_state.pso_resolve.Get(), hr, spare, nullptr, cur, g_state.low_in[idx].Get(), g_state.low_out[idx].Get());
       dx12::Transition(list, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       dx12::Transition(list, g_state.low_in[idx].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
       dx12::Transition(list, g_state.low_out[idx].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
@@ -417,42 +441,55 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
     std::swap(cur, spare);
   }
 
-  // 4. RimBlur (H + V, Live Flow 18_0x6ec80) + RimFix (Live Flow 19_0x6f150) + ComposeFinish (04 + 21)
+  // 4. Quarter-res RimBlur (H + V, when Auto Protections + raw MV active) + fused ComposeFinish
   list->SetDescriptorHeaps(1, heaps);
   list->SetComputeRootSignature(g_state.root.Get());
   dx12::Transition(list, g_state.full[0].Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
   dx12::Transition(list, cur, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
 
-  if (base.rimGain > 0.f) {
-    // Half-res separable RimBlur (radius=8, step=1) preserves the exact 16px 4K footprint at 4x fewer pixels.
+  const bool run_rim = s.auto_protections && (guides.motion != nullptr) && (guides.mv_w > 0) && (guides.mv_h > 0);
+  if (run_rim) {
     Constants bh = base;
     bh.dstW = g_state.rim_w; bh.dstH = g_state.rim_h_dim;
-    bh.rimRadius = 8; bh.rimStep = 1;
-    bh.flags = (base.flags & 1u) | 2u;          // horiz, subMode (A-B)
-    Dispatch(list, g_state.pso_rim_blur.Get(), bh, g_state.rim_h.Get(), g_state.full[0].Get(), cur, g_state.full[0].Get());
+    bh.rimRadius = 4; bh.rimStep = 1;
+    bh.flags = (base.flags & 1u) | 2u;          // horiz, subMode (cur - W0)
+    Dispatch(list, g_state.pso_rim_blur.Get(), bh, g_state.rim_h.Get(), nullptr, g_state.full[0].Get(), cur, g_state.full[0].Get());
     dx12::Transition(list, g_state.rim_h.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     Constants bv = base;
     bv.dstW = g_state.rim_w; bv.dstH = g_state.rim_h_dim;
-    bv.rimRadius = 8; bv.rimStep = 1;
+    bv.rimRadius = 4; bv.rimStep = 1;
     bv.flags = (base.flags & 1u) | 4u;          // vert, copy mode
-    Dispatch(list, g_state.pso_rim_blur.Get(), bv, g_state.rim_v.Get(), g_state.full[0].Get(), g_state.rim_h.Get());
+    Dispatch(list, g_state.pso_rim_blur.Get(), bv, g_state.rim_v.Get(), nullptr, g_state.full[0].Get(), g_state.rim_h.Get());
     dx12::Transition(list, g_state.rim_h.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    // Scale low-res MVs into output pixels for RimFix's motion-border detector (keep raw scale for nvngx_dlssnr.dll).
-    Constants rf = base;
-    const float rx = (guides.motion && guides.mv_w > 0 && guides.low_res_mv) ? (static_cast<float>(w) / static_cast<float>(guides.mv_w)) : 1.f;
-    const float ry = (guides.motion && guides.mv_h > 0 && guides.low_res_mv) ? (static_cast<float>(h) / static_cast<float>(guides.mv_h)) : 1.f;
-    rf.mvScaleX = guides.mv_scale_x * rx;
-    rf.mvScaleY = guides.mv_scale_y * ry;
-    Dispatch(list, g_state.pso_rim_fix.Get(), rf, g_state.delta.Get(), g_state.full[0].Get(), cur, g_state.rim_v.Get(), guides.motion);
-    dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-  } else {
-    Dispatch(list, g_state.pso_rim_fix.Get(), base, g_state.delta.Get(), g_state.full[0].Get(), cur, nullptr, nullptr);
   }
-  dx12::Transition(list, g_state.delta.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-  Dispatch(list, g_state.pso_compose.Get(), base, output_uav, g_state.full[0].Get(), g_state.delta.Get());
 
-  dx12::Transition(list, g_state.delta.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  // If hud_back_uav aliases hud_back_srv (zero-copy Direct Dual-UAV mode), flip SRV -> UAV strictly for ComposeFinish.
+  if (dual_hud && hud_back_uav == hud_back_srv) {
+    dx12::Transition(list, hud_back_uav, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
+
+  Constants cf = base;
+  cf.flags = (is_sdr ? 1u : 0u) | (dual_hud ? 8u : 0u) | (prism_on ? 16u : 0u) |
+             (run_rim ? 32u : 0u) | (s.auto_protections ? 64u : 0u);
+  cf.rimGain = run_rim ? 0.55f : 0.f;
+  cf.lowLight = s.auto_protections ? 0.35f : 0.f;
+  if (run_rim) {
+    const float rx = (guides.low_res_mv && guides.mv_w > 0) ? (static_cast<float>(w) / static_cast<float>(guides.mv_w)) : 1.f;
+    const float ry = (guides.low_res_mv && guides.mv_h > 0) ? (static_cast<float>(h) / static_cast<float>(guides.mv_h)) : 1.f;
+    cf.mvScaleX = guides.mv_scale_x * rx;
+    cf.mvScaleY = guides.mv_scale_y * ry;
+  }
+  Dispatch(list, g_state.pso_compose.Get(), cf,
+           output_uav, dual_hud ? hud_back_uav : nullptr,
+           g_state.full[0].Get(), cur, run_rim ? g_state.rim_v.Get() : nullptr, run_rim ? guides.motion : nullptr);
+
+  if (dual_hud && hud_back_uav == hud_back_srv) {
+    dx12::Transition(list, hud_back_uav, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  }
+  if (run_rim) {
+    dx12::Transition(list, g_state.rim_v.Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
   dx12::Transition(list, cur, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
   dx12::Transition(list, g_state.full[0].Get(), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
@@ -468,6 +505,7 @@ bool Execute(ID3D12GraphicsCommandList* list, ID3D12Device* device,
   g_state.status.width = w;
   g_state.status.height = h;
   g_state.status.has_guides = guides.motion != nullptr;
+  g_state.status.hud_preserved = dual_hud;
   g_state.status.mv_w = guides.mv_w;
   g_state.status.mv_h = guides.mv_h;
   return true;

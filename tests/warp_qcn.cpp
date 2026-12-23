@@ -1,4 +1,4 @@
-// Execute all 7 compiled QuantumCore-Next DXIL kernels on D3D12 WARP without NGX or a game.
+// Execute all 6 compiled QuantumCore-Next v0.2.0 DXIL kernels on D3D12 WARP without NGX or a game.
 #define NOMINMAX
 #define WIN32_LEAN_AND_MEAN
 #include <Windows.h>
@@ -22,13 +22,15 @@ using DirectX::PackedVector::HALF;
 using DirectX::PackedVector::XMConvertFloatToHalf;
 using DirectX::PackedVector::XMConvertHalfToFloat;
 
+constexpr float kLog2E = 1.4426950408889634f;
+
 struct alignas(4) Constants {
   uint32_t srcW, srcH, dstW, dstH;
   uint32_t mvW, mvH, encoding, flags;
-  float gain, damp, rimGain, edgeGuard;
+  float gain, damp, rimGain, compare;
   float lowLight, keepColour, sharp, bright;
-  float contrast, sat, warm, sigmaRgb;
-  float sigmaXy, rimSigmaR;
+  float contrast, sat, warm, negInvSigRgb2;
+  float negInvSigXy2, rimSigmaR;
   int32_t rimRadius, rimStep;
   float mvScaleX, mvScaleY;
   uint32_t mvBaseX, mvBaseY;
@@ -57,7 +59,7 @@ struct WarpCtx {
   UINT stride = 0;
   uint32_t cursor = 0;
 
-  ComPtr<ID3D12PipelineState> pso_encode, pso_shrink, pso_resolve, pso_rim_blur, pso_rim_fix, pso_compose, pso_copy;
+  ComPtr<ID3D12PipelineState> pso_encode, pso_shrink, pso_resolve, pso_rim_blur, pso_compose, pso_copy;
 
   void Init() {
     ComPtr<IDXGIFactory4> factory;
@@ -93,7 +95,6 @@ struct WarpCtx {
     make(QCN_SHRINK, sizeof(QCN_SHRINK), pso_shrink);
     make(QCN_HOSTRESOLVE, sizeof(QCN_HOSTRESOLVE), pso_resolve);
     make(QCN_RIMBLUR, sizeof(QCN_RIMBLUR), pso_rim_blur);
-    make(QCN_RIMFIX, sizeof(QCN_RIMFIX), pso_rim_fix);
     make(QCN_COMPOSEFINISH, sizeof(QCN_COMPOSEFINISH), pso_compose);
     make(QCN_COPYGUIDE, sizeof(QCN_COPYGUIDE), pso_copy);
   }
@@ -160,11 +161,12 @@ struct WarpCtx {
     list->ResourceBarrier(1, &bar);
   }
 
-  void Dispatch(ID3D12PipelineState* pso, const Constants& cb, ID3D12Resource* out0,
+  void Dispatch(ID3D12PipelineState* pso, const Constants& cb,
+                ID3D12Resource* out0, ID3D12Resource* out1,
                 ID3D12Resource* in0, ID3D12Resource* in1 = nullptr,
                 ID3D12Resource* in2 = nullptr, ID3D12Resource* mv = nullptr) {
     const uint32_t base = cursor;
-    cursor += 5;
+    cursor += 6;
     auto cpu = [&](uint32_t i) {
       auto h = heap->GetCPUDescriptorHandleForHeapStart();
       h.ptr += static_cast<SIZE_T>(base + i) * stride;
@@ -190,18 +192,20 @@ struct WarpCtx {
       dev->CreateShaderResourceView(r, &d, cpu(slot));
     };
     uav(0, out0);
-    srv(1, in0); srv(2, in1); srv(3, in2); srv(4, mv, DXGI_FORMAT_R16G16_FLOAT);
+    uav(1, out1);
+    srv(2, in0); srv(3, in1); srv(4, in2); srv(5, mv, DXGI_FORMAT_R16G16_FLOAT);
     list->SetPipelineState(pso);
     list->SetComputeRoot32BitConstants(0, 32, &cb, 0);
     list->SetComputeRootDescriptorTable(1, gpu(0));
-    list->SetComputeRootDescriptorTable(2, gpu(1));
+    list->SetComputeRootDescriptorTable(2, gpu(2));
     list->Dispatch((cb.dstW + 7u) / 8u, (cb.dstH + 7u) / 8u, 1u);
   }
 };
 
 static uint32_t Align256(uint32_t n) { return (n + 255u) & ~255u; }
 
-static ComPtr<ID3D12Resource> UploadFP16(WarpCtx& ctx, uint32_t w, uint32_t h, const std::vector<float>& rgba) {
+static ComPtr<ID3D12Resource> UploadFP16(WarpCtx& ctx, uint32_t w, uint32_t h, const std::vector<float>& rgba,
+                                         D3D12_RESOURCE_STATES final_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE) {
   const uint32_t pitch = Align256(w * 8u);
   auto up = ctx.Buf(size_t(pitch) * h, true);
   uint8_t* ptr = nullptr;
@@ -218,7 +222,7 @@ static ComPtr<ID3D12Resource> UploadFP16(WarpCtx& ctx, uint32_t w, uint32_t h, c
   b.PlacedFootprint.Footprint = {DXGI_FORMAT_R16G16B16A16_FLOAT, w, h, 1, pitch};
   ctx.Begin();
   ctx.list->CopyTextureRegion(&a, 0, 0, 0, &b, nullptr);
-  ctx.Bar(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  ctx.Bar(tex.Get(), D3D12_RESOURCE_STATE_COPY_DEST, final_state);
   ctx.SubmitAndWait();
   return tex;
 }
@@ -339,8 +343,11 @@ static Constants BaseCB(uint32_t w, uint32_t h) {
   cb.srcW = w; cb.srcH = h; cb.dstW = w; cb.dstH = h;
   cb.encoding = 1u; cb.flags = 1u;
   cb.gain = 1.f; cb.damp = 1.f;
-  cb.sigmaRgb = 0.015f; cb.sigmaXy = 3.0f;
-  cb.rimSigmaR = 0.06f; cb.rimRadius = 16; cb.rimStep = 2;
+  const float sig_rgb = 0.016f;
+  const float sig_xy = 3.0f;
+  cb.negInvSigRgb2 = -0.5f * (1.f / 3.f) * kLog2E / (sig_rgb * sig_rgb);
+  cb.negInvSigXy2 = -0.5f * kLog2E / (sig_xy * sig_xy);
+  cb.rimSigmaR = 0.06f; cb.rimRadius = 4; cb.rimStep = 1;
   cb.mvScaleX = 1.f; cb.mvScaleY = 1.f;
   return cb;
 }
@@ -350,10 +357,9 @@ int main() try {
   ctx.Init();
   constexpr uint32_t W = 64, H = 64;
 
-  // Test 1: Encode + ComposeFinish identity with zero delta.
+  // Test 1: Encode (COMPRESS) + fused ComposeFinish exact identity when NR == W0.
   {
     std::vector<float> img(size_t(W) * H * 4u, 1.f);
-    std::vector<float> zero(size_t(W) * H * 4u, 0.f);
     for (uint32_t y = 0; y < H; ++y) {
       for (uint32_t x = 0; x < W; ++x) {
         size_t i = (size_t(y) * W + x) * 4u;
@@ -363,25 +369,24 @@ int main() try {
       }
     }
     auto t_in = UploadFP16(ctx, W, H, img);
-    auto t_zero = UploadFP16(ctx, W, H, zero);
     auto t_enc = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto t_out = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Constants cb = BaseCB(W, H);
     ctx.Begin();
-    ctx.Dispatch(ctx.pso_encode.Get(), cb, t_enc.Get(), t_in.Get());
+    ctx.Dispatch(ctx.pso_encode.Get(), cb, t_enc.Get(), nullptr, t_in.Get());
     ctx.Bar(t_enc.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.Dispatch(ctx.pso_compose.Get(), cb, t_out.Get(), t_enc.Get(), t_zero.Get());
+    ctx.Dispatch(ctx.pso_compose.Get(), cb, t_out.Get(), nullptr, t_enc.Get(), t_enc.Get());
     ctx.SubmitAndWait();
     auto out = ReadFP16(ctx, t_out.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     float max_err = 0.f;
     for (size_t i = 0; i < out.size(); i += 4) {
       for (int c = 0; c < 3; ++c) max_err = std::max(max_err, std::fabs(out[i + c] - img[i + c]));
     }
-    if (max_err >= 1e-3f) { std::printf("FAIL Test1 identity max_err=%f\n", max_err); return 1; }
-    std::printf("PASS Test1 Encode+ComposeFinish identity (max_err=%.6f)\n", max_err);
+    if (max_err >= 2.5e-3f) { std::printf("FAIL Test1 COMPRESS identity max_err=%f\n", max_err); return 1; }
+    std::printf("PASS Test1 Encode(COMPRESS)+ComposeFinish identity (max_err=%.6f)\n", max_err);
   }
 
-  // Test 2: Shrink + HostResolve sharp silhouette edge zero halo bleed.
+  // Test 2: 4-tap bilinear Shrink + exp2 HostResolve sharp silhouette edge preservation (damp = 1.0).
   {
     constexpr uint32_t LW = 32, LH = 32;
     std::vector<float> p_full(size_t(W) * H * 4u, 1.f);
@@ -409,20 +414,19 @@ int main() try {
     auto t_sh = ctx.Tex2D(LW, LH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto t_hr = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Constants cb_sh = BaseCB(W, H); cb_sh.dstW = LW; cb_sh.dstH = LH;
-    Constants cb_hr = BaseCB(W, H); cb_hr.srcW = LW; cb_hr.srcH = LH; cb_hr.damp = 0.88f;
+    Constants cb_hr = BaseCB(W, H); cb_hr.srcW = LW; cb_hr.srcH = LH; cb_hr.damp = 1.0f;
     ctx.Begin();
-    ctx.Dispatch(ctx.pso_shrink.Get(), cb_sh, t_sh.Get(), t_pf.Get());
-    ctx.Dispatch(ctx.pso_resolve.Get(), cb_hr, t_hr.Get(), t_pf.Get(), t_pl.Get(), t_nl.Get());
+    ctx.Dispatch(ctx.pso_shrink.Get(), cb_sh, t_sh.Get(), nullptr, t_pf.Get());
+    ctx.Dispatch(ctx.pso_resolve.Get(), cb_hr, t_hr.Get(), nullptr, t_pf.Get(), t_pl.Get(), t_nl.Get());
     ctx.SubmitAndWait();
     auto out = ReadFP16(ctx, t_hr.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     const float dark_edge = out[(size_t(32) * W + 31) * 4u];
-    const float expected = 0.1f + 0.02f * 0.88f;
-    const float err = std::fabs(dark_edge - expected);
-    if (err >= 0.01f) { std::printf("FAIL Test2 HostResolve edge bleed=%f expected=%f\n", dark_edge, expected); return 1; }
-    std::printf("PASS Test2 Shrink+HostResolve edge preservation (err=%.6f)\n", err);
+    const float err = std::fabs(dark_edge - 0.12f);
+    if (err >= 0.01f) { std::printf("FAIL Test2 HostResolve edge bleed=%f expected=0.12\n", dark_edge); return 1; }
+    std::printf("PASS Test2 4-tap Shrink+exp2 HostResolve edge preservation (err=%.6f)\n", err);
   }
 
-  // Test 3: RimBlur (H+V) + RimFix moving border suppresses rim error more than static.
+  // Test 3: Quarter-res RimBlur + fused ComposeFinish 2-5px moving border suppression (0% zone at 10px away).
   {
     std::vector<float> base_img(size_t(W) * H * 4u, 0.4f);
     std::vector<float> nr_img(size_t(W) * H * 4u, 0.4f);
@@ -432,9 +436,9 @@ int main() try {
       for (uint32_t x = 0; x < W; ++x) {
         size_t i = (size_t(y) * W + x) * 4u;
         base_img[i + 3] = nr_img[i + 3] = 1.f;
-        // Inject a sharp 1px bright rim spike at (32, 32).
-        if (x == 32 && y == 32) { nr_img[i + 0] = nr_img[i + 1] = nr_img[i + 2] = 0.8f; }
-        // Strong motion discontinuity right around x=32 -> spread > 4px.
+        // Inject identical sharp 1px bright spikes at x=32 (on border) and x=22 (10px away).
+        if ((x == 32 || x == 22) && y == 32) { nr_img[i + 0] = nr_img[i + 1] = nr_img[i + 2] = 0.8f; }
+        // Strong motion discontinuity right at x=32 -> spread > 4.5px within 2-5px ring only.
         if (x >= 32) { mv_border[(size_t(y) * W + x) * 2u] = 10.f; }
       }
     }
@@ -442,35 +446,81 @@ int main() try {
     auto t_nr = UploadFP16(ctx, W, H, nr_img);
     auto t_mv0 = UploadRG16F(ctx, W, H, mv_static);
     auto t_mv1 = UploadRG16F(ctx, W, H, mv_border);
-    constexpr uint32_t RW = W / 2, RH = H / 2;
+    constexpr uint32_t RW = W / 4, RH = H / 4;
     auto t_rh = ctx.Tex2D(RW, RH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto t_rv = ctx.Tex2D(RW, RH, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    auto t_d0 = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    auto t_d1 = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto t_o0 = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto t_o1 = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
 
-    Constants bh = BaseCB(W, H); bh.dstW = RW; bh.dstH = RH; bh.rimRadius = 8; bh.rimStep = 1; bh.flags = 1u | 2u; bh.rimGain = 0.4f;
-    Constants bv = BaseCB(W, H); bv.dstW = RW; bv.dstH = RH; bv.rimRadius = 8; bv.rimStep = 1; bv.flags = 1u | 4u; bv.rimGain = 0.4f;
-    Constants rf = BaseCB(W, H); rf.rimGain = 0.4f; rf.mvW = W; rf.mvH = H;
+    Constants bh = BaseCB(W, H); bh.encoding = 0u; bh.dstW = RW; bh.dstH = RH; bh.rimRadius = 4; bh.rimStep = 1; bh.flags = 2u;
+    Constants bv = BaseCB(W, H); bv.encoding = 0u; bv.dstW = RW; bv.dstH = RH; bv.rimRadius = 4; bv.rimStep = 1; bv.flags = 4u;
+    Constants cf = BaseCB(W, H); cf.encoding = 0u; cf.flags = 32u; cf.rimGain = 0.55f; cf.mvW = W; cf.mvH = H;
     ctx.Begin();
-    ctx.Dispatch(ctx.pso_rim_blur.Get(), bh, t_rh.Get(), t_base.Get(), t_nr.Get(), t_base.Get());
+    ctx.Dispatch(ctx.pso_rim_blur.Get(), bh, t_rh.Get(), nullptr, t_base.Get(), t_nr.Get(), t_base.Get());
     ctx.Bar(t_rh.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.Dispatch(ctx.pso_rim_blur.Get(), bv, t_rv.Get(), t_base.Get(), t_rh.Get());
+    ctx.Dispatch(ctx.pso_rim_blur.Get(), bv, t_rv.Get(), nullptr, t_base.Get(), t_rh.Get());
     ctx.Bar(t_rv.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.Dispatch(ctx.pso_rim_fix.Get(), rf, t_d0.Get(), t_base.Get(), t_nr.Get(), t_rv.Get(), t_mv0.Get());
-    ctx.Dispatch(ctx.pso_rim_fix.Get(), rf, t_d1.Get(), t_base.Get(), t_nr.Get(), t_rv.Get(), t_mv1.Get());
+    ctx.Dispatch(ctx.pso_compose.Get(), cf, t_o0.Get(), nullptr, t_base.Get(), t_nr.Get(), t_rv.Get(), t_mv0.Get());
+    ctx.Dispatch(ctx.pso_compose.Get(), cf, t_o1.Get(), nullptr, t_base.Get(), t_nr.Get(), t_rv.Get(), t_mv1.Get());
     ctx.SubmitAndWait();
-    auto d0 = ReadFP16(ctx, t_d0.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    auto d1 = ReadFP16(ctx, t_d1.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    const float v_stat = std::fabs(d0[(size_t(32) * W + 32) * 4u]);
-    const float v_move = std::fabs(d1[(size_t(32) * W + 32) * 4u]);
-    if (!(v_move < v_stat)) {
-      std::printf("FAIL Test3 RimFix moving=%f static=%f\n", v_move, v_stat);
+    auto o0 = ReadFP16(ctx, t_o0.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto o1 = ReadFP16(ctx, t_o1.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const float v_stat = o0[(size_t(32) * W + 32) * 4u];
+    const float v_move = o1[(size_t(32) * W + 32) * 4u];
+    const float v_far  = o1[(size_t(32) * W + 22) * 4u];
+    if (!(v_move < v_stat) || std::fabs(v_far - v_stat) > 1e-3f) {
+      std::printf("FAIL Test3 RimGuard static=%f moving=%f far10px=%f\n", v_stat, v_move, v_far);
       return 1;
     }
-    std::printf("PASS Test3 RimBlur+RimFix border suppression (static=%.4f > moving=%.4f)\n", v_stat, v_move);
+    std::printf("PASS Test3 Quarter-res RimBlur+fused 2-5px guard (static=%.4f > moving=%.4f, far10px=%.4f)\n",
+                v_stat, v_move, v_far);
   }
 
-  // Test 4: CopyGuide copies MV & Depth verbatim and sanitizes NaN/Inf.
+  // Test 4: Dual-UAV crisp HUD preservation (u0 gets clean HUD-less NR, u1 preserves HUD pixels untouched).
+  {
+    std::vector<float> hudless(size_t(W) * H * 4u, 0.30f);
+    std::vector<float> back(size_t(W) * H * 4u, 0.30f);
+    std::vector<float> nr_out(size_t(W) * H * 4u, 0.65f);
+    for (uint32_t y = 0; y < H; ++y) {
+      for (uint32_t x = 0; x < W; ++x) {
+        size_t i = (size_t(y) * W + x) * 4u;
+        hudless[i + 3] = back[i + 3] = nr_out[i + 3] = 1.f;
+        if (x >= 4 && x <= 12 && y >= 4 && y <= 12) {
+          back[i + 0] = back[i + 1] = back[i + 2] = 0.95f;
+        }
+      }
+    }
+    auto t_hl = UploadFP16(ctx, W, H, hudless);
+    auto t_bk_srv = UploadFP16(ctx, W, H, back);
+    auto t_bk_uav = UploadFP16(ctx, W, H, back, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto t_nr = UploadFP16(ctx, W, H, nr_out);
+    auto t_enc = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto t_u0 = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+
+    Constants cb = BaseCB(W, H);
+    cb.flags = 1u | 8u;
+    ctx.Begin();
+    ctx.Dispatch(ctx.pso_encode.Get(), cb, t_enc.Get(), nullptr, t_hl.Get(), t_bk_srv.Get());
+    ctx.Bar(t_enc.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    ctx.Dispatch(ctx.pso_compose.Get(), cb, t_u0.Get(), t_bk_uav.Get(), t_enc.Get(), t_nr.Get());
+    ctx.SubmitAndWait();
+
+    auto u0 = ReadFP16(ctx, t_u0.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    auto u1 = ReadFP16(ctx, t_bk_uav.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    const float u0_hud = u0[(size_t(8) * W + 8) * 4u];
+    const float u0_scn = u0[(size_t(32) * W + 32) * 4u];
+    const float u1_hud = u1[(size_t(8) * W + 8) * 4u];
+    const float u1_scn = u1[(size_t(32) * W + 32) * 4u];
+    if (std::fabs(u1_hud - 0.95f) > 2e-3f || u1_scn < 0.50f || u0_hud < 0.50f || u0_scn < 0.50f) {
+      std::printf("FAIL Test4 Dual-UAV HUD u0=(hud=%.4f,scn=%.4f) u1=(hud=%.4f,scn=%.4f)\n",
+                  u0_hud, u0_scn, u1_hud, u1_scn);
+      return 1;
+    }
+    std::printf("PASS Test4 Dual-UAV HUD preserve (u0_hud=%.4f u0_scn=%.4f, u1_hud=%.4f u1_scn=%.4f)\n",
+                u0_hud, u0_scn, u1_hud, u1_scn);
+  }
+
+  // Test 5: CopyGuide copies MV & Depth verbatim and sanitizes NaN/Inf.
   {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
@@ -485,20 +535,20 @@ int main() try {
     Constants c_mv = BaseCB(W, H); c_mv.flags = 0u;
     Constants c_dp = BaseCB(W, H); c_dp.flags = 1u;
     ctx.Begin();
-    ctx.Dispatch(ctx.pso_copy.Get(), c_mv, t_mv_out.Get(), nullptr, nullptr, nullptr, t_mv_in.Get());
-    ctx.Dispatch(ctx.pso_copy.Get(), c_dp, t_dp_out.Get(), t_dp_in.Get());
+    ctx.Dispatch(ctx.pso_copy.Get(), c_mv, t_mv_out.Get(), nullptr, nullptr, nullptr, nullptr, t_mv_in.Get());
+    ctx.Dispatch(ctx.pso_copy.Get(), c_dp, t_dp_out.Get(), nullptr, t_dp_in.Get());
     ctx.SubmitAndWait();
     auto mv_o = ReadRG16F(ctx, t_mv_out.Get(), W, H);
     auto dp_o = ReadR32F(ctx, t_dp_out.Get(), W, H);
     if (!std::isfinite(mv_o[0]) || !std::isfinite(mv_o[1]) || std::fabs(mv_o[2] - 2.5f) > 1e-2f ||
         !std::isfinite(dp_o[0]) || !std::isfinite(dp_o[1]) || std::fabs(dp_o[2] - 0.75f) > 1e-5f) {
-      std::printf("FAIL Test4 CopyGuide sanitization/copy\n");
+      std::printf("FAIL Test5 CopyGuide sanitization/copy\n");
       return 1;
     }
-    std::printf("PASS Test4 CopyGuide MV+Depth & NaN/Inf sanitize\n");
+    std::printf("PASS Test5 CopyGuide MV+Depth & NaN/Inf sanitize\n");
   }
 
-  // Test 5: Zero NaN/Inf across full pipeline on extreme inputs (NaN, +Inf, -Inf, -1.0, 100.0).
+  // Test 6: Zero NaN/Inf across full pipeline on extreme inputs with Prism, LDS CAS, Grade & Compare Split.
   {
     const float nan = std::numeric_limits<float>::quiet_NaN();
     const float inf = std::numeric_limits<float>::infinity();
@@ -513,21 +563,22 @@ int main() try {
     auto t_enc = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     auto t_out = ctx.Tex2D(W, H, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     Constants cb = BaseCB(W, H);
+    cb.flags = 1u | 16u | 64u;
     cb.sharp = 0.8f; cb.bright = 0.3f; cb.contrast = 0.4f; cb.sat = 0.5f; cb.warm = 0.2f;
-    cb.edgeGuard = 0.85f; cb.lowLight = 0.5f; cb.keepColour = 0.7f;
+    cb.lowLight = 0.35f; cb.keepColour = 0.7f; cb.compare = 0.5f;
     ctx.Begin();
-    ctx.Dispatch(ctx.pso_encode.Get(), cb, t_enc.Get(), t_bad.Get());
+    ctx.Dispatch(ctx.pso_encode.Get(), cb, t_enc.Get(), nullptr, t_bad.Get());
     ctx.Bar(t_enc.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
-    ctx.Dispatch(ctx.pso_compose.Get(), cb, t_out.Get(), t_enc.Get(), t_bad.Get());
+    ctx.Dispatch(ctx.pso_compose.Get(), cb, t_out.Get(), nullptr, t_enc.Get(), t_bad.Get());
     ctx.SubmitAndWait();
     auto out = ReadFP16(ctx, t_out.Get(), W, H, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     for (float v : out) {
-      if (!std::isfinite(v)) { std::printf("FAIL Test5 non-finite output detected\n"); return 1; }
+      if (!std::isfinite(v)) { std::printf("FAIL Test6 non-finite output detected\n"); return 1; }
     }
-    std::printf("PASS Test5 Zero NaN/Inf on extreme inputs\n");
+    std::printf("PASS Test6 Zero NaN/Inf on extreme inputs (Prism+CAS+Grade+Compare)\n");
   }
 
-  std::printf("ALL QCN D3D12 WARP TESTS PASSED\n");
+  std::printf("ALL QCN v0.2.0 D3D12 WARP TESTS PASSED\n");
   return 0;
 } catch (...) {
   return 1;

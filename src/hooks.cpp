@@ -92,7 +92,7 @@ struct GuideCopier {
 
   void Copy(ID3D12GraphicsCommandList* list, ID3D12Resource* src_srv, ID3D12Resource* dst_uav,
             uint32_t w, uint32_t h, bool is_depth) {
-    const uint32_t base = desc.AllocateBlock(5);
+    const uint32_t base = desc.AllocateBlock(6);
     auto make_uav = [&](uint32_t slot, ID3D12Resource* r) {
       D3D12_UNORDERED_ACCESS_VIEW_DESC d = {};
       d.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
@@ -108,10 +108,11 @@ struct GuideCopier {
       dev->CreateShaderResourceView(r, &d, desc.Cpu(base + slot));
     };
     make_uav(0, dst_uav);
-    make_srv(1, is_depth ? src_srv : nullptr, DXGI_FORMAT_R32_FLOAT);
-    make_srv(2, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    make_uav(1, nullptr);
+    make_srv(2, is_depth ? src_srv : nullptr, DXGI_FORMAT_R32_FLOAT);
     make_srv(3, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
-    make_srv(4, is_depth ? nullptr : src_srv, DXGI_FORMAT_R16G16_FLOAT);
+    make_srv(4, nullptr, DXGI_FORMAT_R16G16B16A16_FLOAT);
+    make_srv(5, is_depth ? nullptr : src_srv, DXGI_FORMAT_R16G16_FLOAT);
 
     uint32_t cb[32] = {};
     cb[0] = w; cb[1] = h;
@@ -123,7 +124,7 @@ struct GuideCopier {
     list->SetPipelineState(pso.Get());
     list->SetComputeRoot32BitConstants(0, 32, cb, 0);
     list->SetComputeRootDescriptorTable(1, desc.Gpu(base + 0));
-    list->SetComputeRootDescriptorTable(2, desc.Gpu(base + 1));
+    list->SetComputeRootDescriptorTable(2, desc.Gpu(base + 2));
     list->Dispatch((w + 7u) / 8u, (h + 7u) / 8u, 1u);
   }
 
@@ -152,9 +153,12 @@ std::unordered_map<const NVSDK_NGX_Handle*, FeatureInfo> g_features;
 std::array<GuideSlot, kGuideSlots> g_guides;
 GuideCopier g_copier;
 
-// Owned Before-FG target (DLSSG.Backbuffer / DLSSG.HUDLess are both in NON_PIXEL_SHADER_RESOURCE during eval).
+// Owned Before-FG targets (DLSSG.Backbuffer / DLSSG.HUDLess are both in NON_PIXEL_SHADER_RESOURCE during eval).
 ComPtr<ID3D12Resource> g_fg_target;
-bool g_fg_direct = false;
+ComPtr<ID3D12Resource> g_fg_hud_back;
+D3D12_RESOURCE_STATES g_fg_hud_state = D3D12_RESOURCE_STATE_COMMON;
+uint32_t g_fg_hud_w = 0, g_fg_hud_h = 0;
+DXGI_FORMAT g_fg_hud_fmt = DXGI_FORMAT_UNKNOWN;
 std::atomic<uint64_t> g_fg_last_tick_ms{0};
 D3D12_RESOURCE_STATES g_fg_state = D3D12_RESOURCE_STATE_COMMON;
 uint32_t g_fg_w = 0, g_fg_h = 0;
@@ -201,8 +205,17 @@ bool EnsureFgTarget(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) 
   return g_fg_target != nullptr;
 }
 
+bool EnsureFgHudBack(ID3D12Device* dev, uint32_t w, uint32_t h, DXGI_FORMAT fmt) {
+  if (g_fg_hud_back && g_fg_hud_w == w && g_fg_hud_h == h && g_fg_hud_fmt == fmt) return true;
+  g_fg_hud_back.Reset();
+  g_fg_hud_state = D3D12_RESOURCE_STATE_COPY_DEST;
+  g_fg_hud_back = dx12::CreateTex2D(dev, w, h, fmt, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST, L"QCN FG HudBack");
+  g_fg_hud_w = w; g_fg_hud_h = h; g_fg_hud_fmt = fmt;
+  return g_fg_hud_back != nullptr;
+}
+
 void CaptureGuides(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Handle* handle, const NVSDK_NGX_Parameter* params) {
-  if (!list || !params || !GetSettings().use_game_guides) return;
+  if (!list || !params) return;
   FeatureInfo fi{NVSDK_NGX_Feature_SuperSampling, 0, 0, false, false};
   auto it = g_features.find(handle);
   if (it != g_features.end()) {
@@ -325,7 +338,7 @@ struct FgSwapGuard {
 
 void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* const_params, FgSwapGuard& guard) {
   const Settings s = GetSettings();
-  if (!s.enabled || !s.before_fg || !list || !const_params) return;
+  if (!s.enabled || !list || !const_params) return;
   auto* params = const_cast<NVSDK_NGX_Parameter*>(const_params);
   ID3D12Resource* fg_back = Param<ID3D12Resource*>(params, "DLSSG.Backbuffer", nullptr);
   ID3D12Resource* fg_out = Param<ID3D12Resource*>(params, "DLSSG.OutputInterpolated", nullptr);
@@ -346,13 +359,12 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
 
   std::scoped_lock lock(g_mutex);
   if (mf_idx > 1u) {
-    ID3D12Resource* swap_res = g_fg_direct ? fg_back : g_fg_target.Get();
-    if (swap_res && g_fg_ready.load(std::memory_order_acquire) && g_fg_w == w && g_fg_h == h && g_fg_fmt == sd.Format) {
+    if (g_fg_target && g_fg_ready.load(std::memory_order_acquire) && g_fg_w == w && g_fg_h == h && g_fg_fmt == sd.Format) {
       g_fg_last_tick_ms.store(GetTickCount64(), std::memory_order_release);
       if (hudless_match) {
         guard.params = params;
         guard.orig_hudless = fg_hudless;
-        params->Set("DLSSG.HUDLess", swap_res);
+        params->Set("DLSSG.HUDLess", g_fg_target.Get());
         guard.swapped_hudless = true;
       }
     }
@@ -373,7 +385,7 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     }
     return;
   }
-  if (!direct_fg_uav && !EnsureFgTarget(dev.Get(), w, h, sd.Format)) return;
+  if (!EnsureFgTarget(dev.Get(), w, h, sd.Format)) return;
 
   graph::GuideInput gi = PickNewestGuideLocked(w, h);
   if (!gi.motion) {
@@ -400,21 +412,48 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     gi.reset = Param<unsigned int>(params, "DLSSG.Reset", 0u) != 0u;
   }
 
-  ID3D12Resource* swap_res = nullptr;
+  // Per dlssfg.rs:4446 & :4476, both DLSSG.Backbuffer (pictures.kept) and DLSSG.HUDLess
+  // are already in NON_PIXEL_SHADER_RESOURCE during DLSSG evaluate.
   if (direct_fg_uav) {
-    // Fast path (dlssfg.rs:3130): pictures.kept has ALLOW_UNORDERED_ACCESS -> write NR straight into fg_back!
-    // Eliminates one 4K 66 MB CopyResource, 4 barriers, and 33 MB g_fg_target.
-    dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
-    const bool ran = graph::Execute(list, dev.Get(), fg_hudless, fg_back, w, h, sd.Format, gi);
-    dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    // Case A (zero-copy): u0 = g_fg_target (clean HUD-less NR for DLSSG.HUDLess),
+    // u1 = fg_back (scene-only NR, leaving crisp original HUD pixels untouched in place).
+    dx12::Transition(list, g_fg_target.Get(), g_fg_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    g_fg_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const bool ran = graph::Execute(list, dev.Get(), fg_hudless, g_fg_target.Get(), w, h, sd.Format, gi, fg_back, fg_back);
+    dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+    g_fg_state = D3D12_RESOURCE_STATE_GENERIC_READ;
     if (!ran) return;
-    g_fg_direct = true;
-    g_fg_w = w; g_fg_h = h; g_fg_fmt = sd.Format;
-    g_route = "Before-FG (Direct UAV + HUDLess)";
-    swap_res = fg_back;
+    g_route = "Before-FG (Direct Dual-UAV + Crisp HUD)";
+  } else if (hudless_match) {
+    // Case B (generic game without UAV backbuffer): copy fg_back to g_fg_hud_back, run dual-UAV, copy back.
+    if (!EnsureFgHudBack(dev.Get(), w, h, sd.Format)) return;
+    dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    dx12::Transition(list, g_fg_hud_back.Get(), g_fg_hud_state, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyResource(g_fg_hud_back.Get(), fg_back);
+    dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    dx12::Transition(list, g_fg_hud_back.Get(), D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    g_fg_hud_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    dx12::Transition(list, g_fg_target.Get(), g_fg_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+    g_fg_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const bool ran = graph::Execute(list, dev.Get(), fg_hudless, g_fg_target.Get(), w, h, sd.Format, gi, fg_back, g_fg_hud_back.Get());
+    if (!ran) {
+      dx12::Transition(list, g_fg_hud_back.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_DEST);
+      g_fg_hud_state = D3D12_RESOURCE_STATE_COPY_DEST;
+      dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+      g_fg_state = D3D12_RESOURCE_STATE_GENERIC_READ;
+      return;
+    }
+    dx12::Transition(list, g_fg_hud_back.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+    dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    list->CopyResource(fg_back, g_fg_hud_back.Get());
+    dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+    dx12::Transition(list, g_fg_hud_back.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COPY_DEST);
+    g_fg_hud_state = D3D12_RESOURCE_STATE_COPY_DEST;
+    dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_GENERIC_READ);
+    g_fg_state = D3D12_RESOURCE_STATE_GENERIC_READ;
+    g_route = "Before-FG (HUD-Preserving Copy)";
   } else {
-    // Per dlssfg.rs:4446 & :4476, both DLSSG.Backbuffer (pictures.kept) and DLSSG.HUDLess
-    // are already in NON_PIXEL_SHADER_RESOURCE during DLSSG evaluate.
+    // Case C (no HUDLess texture provided): single-target in-place backbuffer.
     dx12::Transition(list, g_fg_target.Get(), g_fg_state, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
     g_fg_state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
     const bool ran = graph::Execute(list, dev.Get(), src_tex, g_fg_target.Get(), w, h, sd.Format, gi);
@@ -429,9 +468,7 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
     dx12::Transition(list, fg_back, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
     dx12::Transition(list, g_fg_target.Get(), D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_GENERIC_READ);
     g_fg_state = D3D12_RESOURCE_STATE_GENERIC_READ;
-    g_fg_direct = false;
-    g_route = hudless_match ? "Before-FG (In-Place Backbuffer + HUDLess)" : "Before-FG (In-Place Backbuffer)";
-    swap_res = g_fg_target.Get();
+    g_route = "Before-FG (In-Place Backbuffer)";
   }
 
   g_fg_ready.store(true, std::memory_order_release);
@@ -442,7 +479,7 @@ void BeforeEvaluate(ID3D12GraphicsCommandList* list, const NVSDK_NGX_Parameter* 
   if (hudless_match) {
     guard.params = params;
     guard.orig_hudless = fg_hudless;
-    params->Set("DLSSG.HUDLess", swap_res);
+    params->Set("DLSSG.HUDLess", g_fg_target.Get());
     guard.swapped_hudless = true;
   }
 }
@@ -568,7 +605,10 @@ void OnDestroyDevice(ID3D12Device* native_device) {
   if (g_pres_dev && native_device && !dx12::VerifySameUnderlying(native_device, g_pres_dev)) return;
   DrainPresentFenceLocked(1000);
   g_fg_target.Reset();
-  g_fg_direct = false;
+  g_fg_hud_back.Reset();
+  g_fg_hud_state = D3D12_RESOURCE_STATE_COMMON;
+  g_fg_hud_w = g_fg_hud_h = 0;
+  g_fg_hud_fmt = DXGI_FORMAT_UNKNOWN;
   g_fg_state = D3D12_RESOURCE_STATE_COMMON;
   g_fg_w = g_fg_h = 0;
   g_fg_fmt = DXGI_FORMAT_UNKNOWN;
